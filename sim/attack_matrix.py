@@ -36,7 +36,7 @@ MAX_AFTER = 40
 
 
 def trial(attack, arg, line, seed, port, pins=None):
-    ms = mw.MeshSim(seed=seed, port=port, pins=pins)
+    ms = mw.MeshSim(seed=seed, pins=pins)
     try:
         for k in range(ATTACK_AT + MAX_AFTER):
             if k == ATTACK_AT:
@@ -56,7 +56,7 @@ def trial(attack, arg, line, seed, port, pins=None):
 
 
 def clean(seed, rounds, port, pins=None):
-    ms = mw.MeshSim(seed=seed, port=port, pins=pins)
+    ms = mw.MeshSim(seed=seed, pins=pins)
     alarms = suspects = armed_at = 0
     round_us = []
     try:
@@ -80,11 +80,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--clean-rounds", type=int, default=2000)
-    ap.add_argument("--rel", type=float, default=0.20, help="detector relative tolerance")
-    ap.add_argument("--abs", type=int, default=12, help="detector absolute tolerance (cycles)")
+    ap.add_argument("--rel", type=float, default=0.10, help="detector relative tolerance")
+    ap.add_argument("--abs", type=int, default=16, help="detector absolute tolerance (cycles)")
+    ap.add_argument("--port-base", type=int, default=5700, help="bio-sim ports (use distinct ranges to run in parallel)")
+    ap.add_argument("--no-write", action="store_true", help="print only; don't overwrite docs/")
     a = ap.parse_args()
     mw.Detector.__init__.__defaults__ = (16, a.rel, a.abs, 2)
-    port = 5700
+    port = a.port_base
     results = []
     for attack, arg, desc in ATTACKS:
         rows = []
@@ -122,7 +124,8 @@ def main():
            "round_us": round_us}
     docs = HERE.parent / "docs"
     docs.mkdir(exist_ok=True)
-    (docs / "attack-matrix.json").write_text(json.dumps(out, indent=1))
+    if not a.no_write:
+        (docs / "attack-matrix.json").write_text(json.dumps(out, indent=1))
 
     total_clean = sum(c["rounds"] for c in cleans) + bare_clean["rounds"]
     total_alarms = sum(c["alarms"] for c in cleans) + bare_clean["alarms"]
@@ -143,7 +146,8 @@ def main():
            f"median {statistics.median([b['rounds'] for b in bd]) if bd else '-'} rounds.",
            "", f"**False alarms:** {total_alarms} in {total_clean} clean armed rounds "
            f"({len(cleans)} loop meshes + 1 bare-board layout)."]
-    (docs / "attack-matrix.md").write_text("\n".join(md) + "\n")
+    if not a.no_write:
+        (docs / "attack-matrix.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
 
 

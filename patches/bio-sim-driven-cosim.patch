@@ -15,18 +15,44 @@ index 2ac745b..eccec54 100644
  .PHONY: all build run clean json
  
 diff --git a/sim/sim_main.cpp b/sim/sim_main.cpp
-index 6bde11c..075f396 100644
+index 6bde11c..81377f2 100644
 --- a/sim/sim_main.cpp
 +++ b/sim/sim_main.cpp
-@@ -267,6 +267,7 @@ public:
+@@ -222,9 +222,22 @@ public:
+         if (++half_count % pclk_div == 0) dut->pclk = !dut->pclk;
+         eval_dump();
+     }
++    // Advance whole fclk cycles (through the same path as tick(): injects
++    // applied, cycle counted, monitors sampled) until pclk has risen. Stepping
++    // raw half-cycles here froze `cycle`, injects and monitors during every APB
++    // transaction, so pin stimulus scheduled to land mid-transaction arrived late.
+     void advance_to_pclk_posedge() {
+-        uint8_t prev = dut->pclk;
+-        for (;;) { half_step(); if (prev==0 && dut->pclk==1) return; prev=dut->pclk; }
++        for (;;) {
++            uint8_t p0 = dut->pclk;
++            apply_due_injects();
++            half_step();
++            bool rose = (p0==0 && dut->pclk==1);
++            uint8_t p1 = dut->pclk;
++            half_step();
++            rose |= (p1==0 && dut->pclk==1);
++            cycle++; sample_monitors();
++            if (rose) return;
++        }
+     }
+     void run_fclk_cycles(uint64_t n) { for (uint64_t i=0;i<2*n;++i) half_step(); }
+ 
+@@ -267,6 +280,8 @@ public:
      }
      // optional sink for machine-readable event lines (set during serve mode)
      std::function<void(const std::string&)> event_sink;
 +    bool quiet = false;   // driven co-sim: no progress bar / [mon] stdout spam
++    uint64_t late_injects = 0;
  
      void sample_monitors() {
          for (auto& m : monitors) {
-@@ -274,7 +275,7 @@ public:
+@@ -274,7 +289,7 @@ public:
              if (m.has_bit) {
                  uint32_t a=(m.last>>m.bit)&1, b=(cur>>m.bit)&1;
                  if (a!=b) {
@@ -35,7 +61,7 @@ index 6bde11c..075f396 100644
                          (unsigned long long)cycle,(unsigned long long)time_ps,
                          m.name.c_str(),m.bit,a,b);
                      if (event_sink) {
-@@ -284,7 +285,7 @@ public:
+@@ -284,7 +299,7 @@ public:
                      }
                  }
              } else if (cur!=m.last) {
@@ -44,7 +70,7 @@ index 6bde11c..075f396 100644
                      (unsigned long long)cycle,(unsigned long long)time_ps,
                      m.name.c_str(),m.last,cur);
                  if (event_sink) {
-@@ -341,6 +342,7 @@ public:
+@@ -341,6 +356,7 @@ public:
          const uint64_t POLL=2000; const bool bar=(cycles>0);
          auto t0=std::chrono::steady_clock::now(), tl=t0;
          uint64_t done=0; bool trapped=false;
@@ -52,7 +78,7 @@ index 6bde11c..075f396 100644
          while (done<cycles) {
              tick(); done++;
              if (done%POLL==0) {
-@@ -349,11 +351,11 @@ public:
+@@ -349,11 +365,11 @@ public:
                      if (dbg0 & (1u<<12)) trapped=true;
                  }
                  auto now=std::chrono::steady_clock::now();
@@ -66,11 +92,13 @@ index 6bde11c..075f396 100644
          return trapped;
      }
  
-@@ -485,11 +487,12 @@ public:
+@@ -485,11 +501,14 @@ public:
      // full determinism (wall-clock / socket jitter cannot affect the result).
      // Protocol (newline text):
      //   inject <relcycle> <pin> <val>   schedule a pin edge (no reply)
 -    //   run <n>                         advance n cycles -> reply: ran <n>
++    //   inject_at <cycle> <pin> <val>   same, absolute cycle (late ones counted)
++    //   stats                           -> reply: stats cycle <n> late_injects <n>
 +    //   run <n>                         advance n cycles -> reply: ran <n> <abs_cycle>
      //   fifo_drain <bank>               -> reply: drain <bank> <count>, then
      //                                     <count> lines: sample 0x........
@@ -80,9 +108,15 @@ index 6bde11c..075f396 100644
      //   get <signal>                    -> reply: val <signal> 0x........
      //   stop                            end session
      int serve_accept(int port, bool wait_for_client, int* lfd_out) {
-@@ -519,8 +522,11 @@ public:
+@@ -518,9 +537,17 @@ public:
+         if (op.empty() || op[0]=='#') return false;
          if (op=="inject") { uint64_t cyc; int pin,val;
              if (is>>cyc>>pin>>val) schedule_inject(cyc,pin,val); return false; }
++        if (op=="inject_at") { uint64_t at; int pin,val;   // absolute cycle; late -> applied next tick
++            if (is>>at>>pin>>val) { if (at<cycle) { late_injects++; at=cycle; } schedule_inject(at-cycle,pin,val); }
++            return false; }
++        if (op=="stats") { char b[96]; snprintf(b,sizeof b,"stats cycle %llu late_injects %llu",
++            (unsigned long long)cycle,(unsigned long long)late_injects); send_line(b); return false; }
          if (op=="run") { uint64_t n=0; is>>n; run(n,false);
 -            char b[64]; snprintf(b,sizeof b,"ran %llu",(unsigned long long)n); send_line(b); return false; }
 +            char b[80]; snprintf(b,sizeof b,"ran %llu %llu",(unsigned long long)n,(unsigned long long)cycle); send_line(b); return false; }
@@ -93,7 +127,7 @@ index 6bde11c..075f396 100644
          if (op=="get") { std::string s; if (is>>s) {
              char b[96]; snprintf(b,sizeof b,"val %s 0x%08x",s.c_str(),read_signal(s)); send_line(b);} return false; }
          if (op=="fifo_drain" || op=="fifo_read") {
-@@ -546,6 +552,8 @@ public:
+@@ -546,6 +573,8 @@ public:
          if (cfd < 0) { if (lfd>=0) ::close(lfd); printf("[serve] no client; stopping\n"); return; }
          client_fd=cfd;
          printf("[serve] driven client connected\n"); fflush(stdout);
@@ -102,7 +136,7 @@ index 6bde11c..075f396 100644
          send_line("# bio-sim ready (driven)");
  
          std::string bufd; std::string line;
-@@ -570,6 +578,7 @@ public:
+@@ -570,6 +599,7 @@ public:
          while (!g_stop) { if (!next_line(line)) break; if (handle_driven_line(line)) break; }
  
          send_line("# bye");

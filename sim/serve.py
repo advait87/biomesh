@@ -41,7 +41,7 @@ class Engine:
     def _new_session(self):
         pins = mw.BARE_PINS if self.layout == "bare" else mw.DEFAULT_PINS
         self.port += 1
-        self.ms = mw.MeshSim(pins=pins, seed=secrets.randbits(16), port=self.port)
+        self.ms = mw.MeshSim(pins=pins, seed=secrets.randbits(16))
         self.k = 0
         self.vault = {"state": "SEALED", "fp": f"{secrets.randbits(32):08x}", "events": []}
         self.halted = False

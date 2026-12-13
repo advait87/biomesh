@@ -16,11 +16,11 @@
    "arg": 5.0,
    "desc": "light touch / fine probe (+5 pF)",
    "trials": 20,
-   "detected": 6,
-   "missed": 14,
+   "detected": 17,
+   "missed": 3,
    "false_alarms": 0,
-   "rounds_median": 3.5,
-   "rounds_max": 28
+   "rounds_median": 2,
+   "rounds_max": 3
   },
   {
    "attack": "bypass",
@@ -75,7 +75,7 @@
    "missed": 0,
    "false_alarms": 0,
    "rounds_median": 2.0,
-   "rounds_max": 4
+   "rounds_max": 6
   },
   {
    "attack": "replay",
@@ -91,35 +91,35 @@
  ],
  "clean": [
   {
-   "rounds": 1500,
+   "rounds": 2000,
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
    "round_us": 5.211428571428572
   },
   {
-   "rounds": 1500,
+   "rounds": 2000,
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
    "round_us": 5.211428571428572
   },
   {
-   "rounds": 1500,
+   "rounds": 2000,
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
    "round_us": 5.211428571428572
   },
   {
-   "rounds": 1500,
+   "rounds": 2000,
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
    "round_us": 4.937142857142857
   },
   {
-   "rounds": 1500,
+   "rounds": 2000,
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
@@ -148,7 +148,7 @@
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 293.2,
+   "us": 293.1085714285714,
    "verdict": "probe (added capacitance)"
   },
   {
@@ -160,7 +160,7 @@
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 292.9257142857143,
+   "us": 293.2,
    "verdict": "probe (added capacitance)"
   },
   {
@@ -189,7 +189,7 @@
   }
  ],
  "bare_clean": {
-  "rounds": 1500,
+  "rounds": 2000,
   "alarms": 0,
   "suspect_rounds": 0,
   "armed_at": 15,

@@ -121,6 +121,12 @@ class World:
 # ---------------------------------------------------------------- bio-sim link
 
 
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class BioSim:
     def __init__(self, bin_path: Path, world: World, port: int, trace: str | None):
         self.world = world
@@ -143,26 +149,36 @@ class BioSim:
         exe = BIOSIM / "build" / "bio_sim"
         if not exe.exists():
             sys.exit(f"bio-sim not built: run `make build` in {BIOSIM}")
+        # stdout goes to a file: an unread pipe can fill up and stall the simulator
+        self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
         self.proc = subprocess.Popen([str(exe), self.cfg_file.name], cwd=BIOSIM,
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for _ in range(200):
+                                     stdout=self.log, stderr=subprocess.STDOUT, text=True)
+        deadline = time.time() + 15
+        while True:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"bio-sim exited ({self.proc.returncode}):\n{self._log_tail()}")
             try:
-                self.sock = socket.create_connection(("127.0.0.1", port))
+                self.sock = socket.create_connection(("127.0.0.1", port), timeout=1)
                 break
             except OSError:
+                if time.time() > deadline:
+                    raise RuntimeError("bio-sim did not open its port:\n" + self._log_tail())
                 time.sleep(0.05)
-        else:
-            raise RuntimeError("bio-sim did not open its port:\n" + self.proc.stdout.read())
+        self.sock.settimeout(60)          # a wedged simulator raises instead of hanging forever
         self.f = self.sock.makefile("r")
         self.cycle = 0
         self.levels = {ln.drive_pin: 0 for ln in world.lines}
-        self.dirs = {ln.drive_pin: 0 for ln in world.lines}
         self.sense = {ln.sense_pin: 0 for ln in world.lines}
-        self.pending: list[tuple[int, int, int]] = []    # (at_cycle, pin, val) already injected
-        assert self.f.readline().startswith("# bio-sim ready")
+        banner = self.f.readline()
+        if not banner.startswith("# bio-sim ready"):
+            raise RuntimeError(f"port {port}: expected bio-sim banner, got {banner!r}\n{self._log_tail()}")
         self.dirs = {ln.drive_pin: 0 for ln in world.lines}
         # the RTL sees sense pins low at reset; settle them to the world's state
         self._resolve(0)
+
+    def _log_tail(self, n: int = 2000) -> str:
+        self.log.flush()
+        return Path(self.log.name).read_text()[-n:]
 
     def send(self, s: str):
         self.sock.sendall((s + "\n").encode())
@@ -249,8 +265,13 @@ class BioSim:
             self.send("stop")
             self.sock.close()
         finally:
-            self.proc.wait(timeout=10)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
             os.unlink(self.cfg_file.name)
+            self.log.close()
+            os.unlink(self.log.name)
 
 
 # ---------------------------------------------------------------- detector
@@ -269,7 +290,7 @@ class Round:
 class Detector:
     """Host-side policy. Mirrors what the Xous tamper service does on silicon."""
 
-    def __init__(self, n: int, enroll_rounds: int = 16, rel_tol: float = 0.20, abs_tol: int = 6,
+    def __init__(self, n: int, enroll_rounds: int = 16, rel_tol: float = 0.10, abs_tol: int = 16,
                  confirm: int = 2):
         self.n, self.enroll_rounds = n, enroll_rounds
         self.rel_tol, self.abs_tol, self.confirm = rel_tol, abs_tol, confirm
@@ -332,7 +353,7 @@ BARE_PINS = [(0, 8), (1, 9), (2, 10), (5, 5)]
 
 
 class MeshSim:
-    def __init__(self, lines: int = 4, seed: int = 1, port: int = 5577, trace: str | None = None,
+    def __init__(self, lines: int = 4, seed: int = 1, port: int | None = None, trace: str | None = None,
                  settle_cycles: int = 1200, timeout_cycles: int = 4000, pins=None):
         bin_path = ROOT / "bio" / "mesh" / "mesh.bin"
         if not bin_path.exists():
@@ -343,7 +364,7 @@ class MeshSim:
         world_lines = [Line(d, s, c_pf=rng.uniform(15, 35)) if d != s else
                        Line(d, s, r_ohm=47_000.0, c_pf=rng.uniform(6, 10)) for d, s in pins]
         self.world = World(world_lines, rng)
-        self.sim = BioSim(bin_path, self.world, port, trace)
+        self.sim = BioSim(bin_path, self.world, port or free_port(), trace)
         self.trng = random.SystemRandom()
         n = len(world_lines)
         self.n = n
