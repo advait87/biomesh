@@ -110,9 +110,10 @@ recharging it. A bare Dabao needs no extra parts for these.
 | `patches/bio-sim-driven-cosim.patch` | bio-sim improvements needed for co-simulation (below) |
 | `firmware/SHA256SUMS` | hashes of the mesh-enabled Dabao image |
 
-The Xous side (driver `libs/bio-lib/src/c/mesh/`, command
-`apps-dabao/dabao-console/src/cmds/mesh.rs`) is on the `biomesh` branch of the
-xous-core fork.
+The Xous side is a two-commit patch series against xous-core
+(`patches/xous-core/`, base recorded in `BASE`): a `bio-lib` driver
+(`libs/bio-lib/src/c/mesh/`, readable copy in `xous/bio-lib-mesh/`) and the
+`mesh` console command (`xous/dabao-console/mesh.rs`).
 
 ## Reproduce
 
@@ -134,7 +135,10 @@ python3 sim/serve.py                        # dashboard on http://127.0.0.1:8077
 ### On a Dabao
 
 ```sh
-cd ext/xous-core && git checkout biomesh
+git clone https://github.com/betrusted-io/xous-core && cd xous-core
+git checkout 19bdc4672 && git checkout -b biomesh
+git am ../biomesh/patches/xous-core/*.patch   # driver + mesh command (BIO code included)
+# use a full clone, not --depth 1: the image signer derives the version from git tags
 rustup override set 1.100.1                 # Xous ships riscv32imac-unknown-xous-elf std for this
 cargo xtask install-toolchain --force
 cargo xtask dabao dabao-console             # target/riscv32imac-unknown-xous-elf/release/*.uf2

@@ -1,0 +1,1317 @@
+From 853165b0eeec74796ac8c9f298efbdb49afd09c0 Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Mon, 14 Dec 2026 00:19:43 +0530
+Subject: [PATCH 1/2] bio-lib: BIO active tamper mesh driver; dabao-console:
+ mesh command with RRAM vault zeroize
+---
+ apps-dabao/dabao-console/Cargo.toml       |   1 +
+ apps-dabao/dabao-console/src/cmds.rs      |   5 +
+ apps-dabao/dabao-console/src/cmds/mesh.rs | 350 +++++++++++++++++
+ libs/bio-lib/Cargo.toml                   |   1 +
+ libs/bio-lib/src/c/mesh/main.c            | 152 ++++++++
+ libs/bio-lib/src/c/mesh/mesh.rs           | 456 ++++++++++++++++++++++
+ libs/bio-lib/src/c/mesh/mod.rs            | 238 +++++++++++
+ libs/bio-lib/src/c/mod.rs                 |   2 +
+ 8 files changed, 1205 insertions(+)
+ create mode 100644 apps-dabao/dabao-console/src/cmds/mesh.rs
+ create mode 100644 libs/bio-lib/src/c/mesh/main.c
+ create mode 100644 libs/bio-lib/src/c/mesh/mesh.rs
+ create mode 100644 libs/bio-lib/src/c/mesh/mod.rs
+
+diff --git a/apps-dabao/dabao-console/Cargo.toml b/apps-dabao/dabao-console/Cargo.toml
+index dc9e56a2d..592ceeaa5 100644
+--- a/apps-dabao/dabao-console/Cargo.toml
++++ b/apps-dabao/dabao-console/Cargo.toml
+@@ -44,6 +44,7 @@ board-dabao = [
+     # default BIO libs
+     "bio-lib/ws2812",
+     "bio-lib/captouch",
++    "bio-lib/c-mesh",
+ ]
+ bio-math-test = ["bio-lib/c-math-test"]
+ bio-wheel-test = ["bio-lib/c-colorwheel"]
+diff --git a/apps-dabao/dabao-console/src/cmds.rs b/apps-dabao/dabao-console/src/cmds.rs
+index 24de39b6b..ecaea1d6c 100644
+--- a/apps-dabao/dabao-console/src/cmds.rs
++++ b/apps-dabao/dabao-console/src/cmds.rs
+@@ -102,6 +102,8 @@ mod touch;
+ use touch::*;
+ mod bio;
+ use bio::*;
++mod mesh;
++use mesh::*;
+ 
+ pub struct CmdEnv {
+     common_env: CommonEnv,
+@@ -116,6 +118,7 @@ pub struct CmdEnv {
+     ws2812_cmd: Ws2812,
+     touch_cmd: Touch,
+     bio: BioLoader,
++    mesh_cmd: MeshCmd,
+ }
+ impl CmdEnv {
+     pub fn new(xns: &xous_names::XousNames, echo: Arc<AtomicBool>) -> CmdEnv {
+@@ -147,6 +150,7 @@ impl CmdEnv {
+             ws2812_cmd: Ws2812::new(),
+             touch_cmd: Touch::new(),
+             bio: BioLoader::new(),
++            mesh_cmd: MeshCmd::new(),
+         }
+     }
+ 
+@@ -177,6 +181,7 @@ impl CmdEnv {
+             &mut self.ws2812_cmd,
+             &mut self.touch_cmd,
+             &mut self.bio,
++            &mut self.mesh_cmd,
+         ];
+ 
+         if let Some(cmdline) = maybe_cmdline {
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+new file mode 100644
+index 000000000..f5306e4a4
+--- /dev/null
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -0,0 +1,350 @@
++//! `mesh` - BIO active tamper mesh + RRAM vault.
++//!
++//! A BIO core probes external wire loops (or bare pads) with TRNG challenges
++//! and times each edge to one 700 MHz cycle. This command enrolls a timing
++//! fingerprint per line, then watches; on a confirmed anomaly it zeroizes a
++//! 32-byte secret held in an RRAM app-key slot (owned by the keystore
++//! process) and appends to a tamper log that survives reboots.
++//!
++//! The policy mirrors `biomesh/sim/meshworld.py::Detector` so the same logic
++//! is exercised against the BIO RTL co-simulation.
++use core::fmt::Write;
++
++use bio_lib::c::mesh::{DELAY_TIMEOUT, FCLK_HZ, Mesh, MeshLine, MeshReport};
++
++use crate::{CommonEnv, ShellCmdApi};
++
++const VAULT_SLOT: usize = 200;
++const LOG_SLOT: usize = 201;
++const LOG_MAGIC: u32 = 0x4D45_5348; // "MESH"
++
++const DEFAULT_SETTLE: u32 = 1200; // ~1.7 us
++const DEFAULT_TIMEOUT: u32 = 20_000; // ~29 us
++/// bare board default: four single-pin pads you can touch (PB1..PB4 are BIO 1..4)
++const DEFAULT_LINES: [MeshLine; 2] = [MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 2 }];
++
++struct Policy {
++    enroll: usize,
++    rel_pct: u32,
++    abs: u32,
++    confirm: u32,
++    samples: Vec<[Vec<u32>; 2]>,
++    base: Option<Vec<[u32; 2]>>,
++    strikes: Vec<u32>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++enum Reason {
++    StaticMismatch = 1,
++    NoEdge = 2,
++    SlowEdge = 3,
++    FastEdge = 4,
++}
++
++impl Policy {
++    fn new(n: usize, enroll: usize, rel_pct: u32, abs: u32, confirm: u32) -> Self {
++        Policy {
++            enroll,
++            rel_pct,
++            abs,
++            confirm,
++            samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
++            base: None,
++            strikes: vec![0; n],
++        }
++    }
++
++    fn armed(&self) -> bool { self.base.is_some() }
++
++    fn median(v: &[u32]) -> u32 {
++        let mut s = v.to_vec();
++        s.sort();
++        s[s.len() / 2]
++    }
++
++    /// Returns (line, reason, confirmed) for each suspicious line.
++    fn observe(&mut self, r: &MeshReport) -> Vec<(usize, Reason, bool)> {
++        let n = self.samples.len();
++        if self.base.is_none() {
++            for i in 0..n {
++                let e = ((r.edges >> i) & 1) as usize;
++                if r.delays[i] < DELAY_TIMEOUT {
++                    self.samples[i][e].push(r.delays[i]);
++                }
++            }
++            let total: usize = self.samples.iter().map(|s| s[0].len() + s[1].len()).sum();
++            if self.samples.iter().all(|s| s[0].len() + s[1].len() >= 3) && total >= self.enroll * n {
++                self.base = Some(
++                    self.samples
++                        .iter()
++                        .map(|s| {
++                            let all: Vec<u32> = s[0].iter().chain(s[1].iter()).copied().collect();
++                            let pick =
++                                |e: usize| if s[e].len() >= 3 { Self::median(&s[e]) } else { Self::median(&all) };
++                            [pick(0), pick(1)]
++                        })
++                        .collect(),
++                );
++            }
++            return Vec::new();
++        }
++        let base = self.base.as_ref().unwrap();
++        let mut out = Vec::new();
++        for i in 0..n {
++            let e = ((r.edges >> i) & 1) as usize;
++            let d = r.delays[i];
++            let b = base[i][e];
++            let slack = core::cmp::max(b * self.rel_pct / 100, self.abs);
++            let reason = if (r.mismatch >> i) & 1 != 0 {
++                Some(Reason::StaticMismatch)
++            } else if d >= DELAY_TIMEOUT {
++                Some(Reason::NoEdge)
++            } else if d > b + slack {
++                Some(Reason::SlowEdge)
++            } else if d + slack < b {
++                Some(Reason::FastEdge)
++            } else {
++                None
++            };
++            match reason {
++                Some(why) => {
++                    self.strikes[i] += 1;
++                    out.push((i, why, self.strikes[i] >= self.confirm));
++                }
++                None => self.strikes[i] = 0,
++            }
++        }
++        out
++    }
++}
++
++pub struct MeshCmd {
++    lines: Vec<MeshLine>,
++    settle: u32,
++    timeout: u32,
++    rel_pct: u32,
++    abs: u32,
++    confirm: u32,
++    enroll: usize,
++    keystore: Option<keystore::Keystore>,
++}
++
++impl MeshCmd {
++    pub fn new() -> Self {
++        MeshCmd {
++            lines: DEFAULT_LINES.to_vec(),
++            settle: DEFAULT_SETTLE,
++            timeout: DEFAULT_TIMEOUT,
++            rel_pct: 20,
++            abs: 12,
++            confirm: 2,
++            enroll: 32,
++            keystore: None,
++        }
++    }
++
++    fn ks(&mut self, env: &CommonEnv) -> &keystore::Keystore {
++        if self.keystore.is_none() {
++            self.keystore = Some(keystore::Keystore::new(&env.xns));
++        }
++        self.keystore.as_ref().unwrap()
++    }
++
++    fn fingerprint(data: &[u8; 32]) -> u32 {
++        // FNV-1a: enough to show "same secret / different secret / gone"
++        let mut h: u32 = 0x811c_9dc5;
++        for b in data {
++            h ^= *b as u32;
++            h = h.wrapping_mul(0x0100_0193);
++        }
++        h
++    }
++
++    fn vault_status(&mut self, env: &CommonEnv) -> String {
++        let ks = self.ks(env);
++        let secret = ks.read_app_key(VAULT_SLOT).unwrap_or([0u8; 32]);
++        let log = ks.read_app_key(LOG_SLOT).unwrap_or([0u8; 32]);
++        let magic = u32::from_le_bytes(log[0..4].try_into().unwrap());
++        let events = if magic == LOG_MAGIC { u32::from_le_bytes(log[4..8].try_into().unwrap()) } else { 0 };
++        let state = if secret.iter().all(|&b| b == 0) || secret.iter().all(|&b| b == 0xFF) {
++            "EMPTY".to_string()
++        } else {
++            format!("SEALED fp={:08x}", Self::fingerprint(&secret))
++        };
++        if events > 0 {
++            format!(
++                "vault {} | tamper events {} (last: line {} reason {} round {})",
++                state,
++                events,
++                log[8],
++                log[9],
++                u32::from_le_bytes(log[12..16].try_into().unwrap())
++            )
++        } else {
++            format!("vault {} | tamper events 0", state)
++        }
++    }
++
++    fn zeroize(&mut self, env: &CommonEnv, line: usize, why: Reason, round: u32) {
++        let ks = self.ks(env);
++        // overwrite the secret first, then record the evidence
++        ks.write_app_key(VAULT_SLOT, &[0u8; 32]).ok();
++        let old = ks.read_app_key(LOG_SLOT).unwrap_or([0u8; 32]);
++        let magic = u32::from_le_bytes(old[0..4].try_into().unwrap());
++        let count = if magic == LOG_MAGIC { u32::from_le_bytes(old[4..8].try_into().unwrap()) } else { 0 };
++        let mut log = [0u8; 32];
++        log[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
++        log[4..8].copy_from_slice(&(count + 1).to_le_bytes());
++        log[8] = line as u8;
++        log[9] = why as u8;
++        log[12..16].copy_from_slice(&round.to_le_bytes());
++        ks.write_app_key(LOG_SLOT, &log).ok();
++    }
++
++    fn parse_lines(spec: &[&str]) -> Option<Vec<MeshLine>> {
++        // "1 2 3" -> single pads; "0:8 1:9" -> drive:sense pairs (BIO pin numbers)
++        let mut out = Vec::new();
++        for t in spec {
++            if let Some((a, b)) = t.split_once(':') {
++                out.push(MeshLine::pair(a.parse().ok()?, b.parse().ok()?));
++            } else {
++                out.push(MeshLine::single(t.parse().ok()?));
++            }
++        }
++        if out.is_empty() { None } else { Some(out) }
++    }
++
++    fn fmt_round(k: u32, r: &MeshReport, state: &str) -> String {
++        let mut s = format!("MESH {} seq={} mm={:03x} d=", k, r.seq, r.mismatch);
++        for (i, d) in r.delays.iter().enumerate() {
++            let e = if (r.edges >> i) & 1 != 0 { 'r' } else { 'f' };
++            if *d >= DELAY_TIMEOUT {
++                s.push_str("----");
++            } else {
++                write!(s, "{}", d).ok();
++            }
++            s.push(e);
++            if i + 1 < r.delays.len() {
++                s.push(',');
++            }
++        }
++        write!(s, " {}", state).ok();
++        s
++    }
++}
++
++impl<'a> ShellCmdApi<'a> for MeshCmd {
++    cmd_api!(mesh);
++
++    fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
++        let mut ret = String::new();
++        let helpstring = "mesh [lines <p|d:s>...] [tol <pct> <cycles>] [seal] [status] [watch [rounds]] [scan [rounds]] [forget]\n\
++            pins are BIO numbers: 0-15 = PB0-15, 16-31 = PC0-15";
++        let tokens: Vec<&str> = args.split_whitespace().collect();
++        match tokens.first().copied() {
++            Some("lines") => match Self::parse_lines(&tokens[1..]) {
++                Some(l) => {
++                    self.lines = l;
++                    write!(ret, "mesh lines = {:?}", self.lines).ok();
++                }
++                None => {
++                    write!(ret, "usage: mesh lines 1 2 3 (pads) | mesh lines 0:8 1:9 (loops)").ok();
++                }
++            },
++            Some("tol") => {
++                if let (Some(p), Some(a)) = (tokens.get(1), tokens.get(2)) {
++                    self.rel_pct = p.parse().unwrap_or(self.rel_pct);
++                    self.abs = a.parse().unwrap_or(self.abs);
++                }
++                write!(ret, "tolerance: {}% or {} cycles, confirm {} rounds", self.rel_pct, self.abs, self.confirm)
++                    .ok();
++            }
++            Some("seal") => {
++                let mut words = [0u32; 8];
++                env.trng.fill_buf(&mut words).ok();
++                let mut secret = [0u8; 32];
++                for (i, w) in words.iter().enumerate() {
++                    secret[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
++                }
++                self.ks(env).write_app_key(VAULT_SLOT, &secret).ok();
++                write!(ret, "sealed a fresh TRNG secret into RRAM slot {}\n{}", VAULT_SLOT, self.vault_status(env))
++                    .ok();
++            }
++            Some("status") => {
++                write!(ret, "{}", self.vault_status(env)).ok();
++            }
++            Some("forget") => {
++                self.ks(env).write_app_key(LOG_SLOT, &[0u8; 32]).ok();
++                write!(ret, "tamper log cleared").ok();
++            }
++            Some("scan") | Some("watch") => {
++                let watch = tokens[0] == "watch";
++                let rounds: u32 =
++                    tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { u32::MAX } else { 50 });
++                let mut mesh = match Mesh::new(&self.lines, self.settle, self.timeout) {
++                    Ok(m) => m,
++                    Err(e) => {
++                        write!(ret, "mesh init failed: {:?}", e).ok();
++                        return Ok(Some(ret));
++                    }
++                };
++                log::info!(
++                    "MESH start lines={:?} fclk={} settle={} timeout={} tol={}%/{}",
++                    self.lines,
++                    FCLK_HZ,
++                    self.settle,
++                    self.timeout,
++                    self.rel_pct,
++                    self.abs
++                );
++                if watch {
++                    log::info!("MESH {}", self.vault_status(env));
++                }
++                let mut policy = Policy::new(self.lines.len(), self.enroll, self.rel_pct, self.abs, self.confirm);
++                let mut k = 0u32;
++                while k < rounds {
++                    let challenge = env.trng.get_u32().unwrap_or(0);
++                    let r = match mesh.round(challenge, std::time::Duration::from_millis(50)) {
++                        Ok(r) => r,
++                        Err(e) => {
++                            log::info!("MESH error {:?}", e);
++                            break;
++                        }
++                    };
++                    let was_armed = policy.armed();
++                    let findings = if watch { policy.observe(&r) } else { Vec::new() };
++                    let confirmed = findings.iter().find(|f| f.2);
++                    let state = if !watch {
++                        "scan".to_string()
++                    } else if let Some((line, why, _)) = confirmed {
++                        format!("TAMPER line={} reason={:?}", line, why)
++                    } else if !findings.is_empty() {
++                        format!("suspect {:?}", findings.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>())
++                    } else if policy.armed() {
++                        "armed".to_string()
++                    } else {
++                        "enrolling".to_string()
++                    };
++                    if !findings.is_empty() || k % 10 == 0 || !watch || (policy.armed() && !was_armed) {
++                        log::info!("{}", Self::fmt_round(k, &r, &state));
++                    }
++                    if policy.armed() && !was_armed {
++                        log::info!("MESH armed baseline={:?}", policy.base.as_ref().unwrap());
++                    }
++                    if let Some((line, why, _)) = confirmed.copied() {
++                        self.zeroize(env, line, why, k);
++                        log::info!("MESH ZEROIZED {}", self.vault_status(env));
++                        break;
++                    }
++                    k += 1;
++                    env.ticktimer.sleep_ms(if watch { 20 } else { 5 }).ok();
++                }
++                write!(ret, "mesh done after {} rounds", k).ok();
++            }
++            _ => {
++                write!(ret, "{}", helpstring).ok();
++            }
++        }
++        Ok(Some(ret))
++    }
++}
+diff --git a/libs/bio-lib/Cargo.toml b/libs/bio-lib/Cargo.toml
+index bed430a1e..e69454fc5 100644
+--- a/libs/bio-lib/Cargo.toml
++++ b/libs/bio-lib/Cargo.toml
+@@ -21,6 +21,7 @@ num-traits = { version = "0.2.14", default-features = false }
+ # C generated
+ c-math-test = []
+ c-colorwheel = []
++c-mesh = []
+ 
+ # hand coded
+ mac-demo = []
+diff --git a/libs/bio-lib/src/c/mesh/main.c b/libs/bio-lib/src/c/mesh/main.c
+new file mode 100644
+index 000000000..debbed919
+--- /dev/null
++++ b/libs/bio-lib/src/c/mesh/main.c
+@@ -0,0 +1,152 @@
++#include <stdint.h>
++
++#include "bio.h" // this must always be first
++
++// BIO active tamper mesh
++// ----------------------
++// Each mesh "line" is a wire loop: the BIO drives one end (drive pin) and
++// listens on the other end (sense pin). Every round:
++//
++//   1. STATIC: the host pushes a fresh TRNG word. Bit i is driven onto line i,
++//      all lines at once. After `settle` cycles we read every sense pin back.
++//      A cut, a short to a rail, a bridge between lines, or a fake signal
++//      source all show up as mismatches, and because the pattern is fresh
++//      random each round an attacker cannot pre-record or predict it.
++//
++//   2. TIMING: each line is toggled on its own and we count fabric-clock
++//      cycles (x31, 700 MHz = 1.43 ns/count) until its sense pin follows.
++//      That RC delay is a fingerprint of the physical wire: a probe adds
++//      capacitance (slower), a bypass jumper removes most of the loop
++//      (faster), a cut never arrives (timeout).
++//
++// Single-pin lines: if a line's drive mask equals its sense mask, the line is
++// one pad (a guard trace, an enclosure foil, or just a bare pin on the board).
++// It has no static check; its timing is "discharge the pad, release it, count
++// cycles until the internal pull-up recharges it" -- the captouch principle.
++// A finger or probe on the pad adds capacitance and slows the recharge.
++//
++// FIFOs: each BIO FIFO bank is a single shared queue -- a word the BIO pushes
++// can be popped back by the BIO itself. So requests and responses use
++// different banks: challenges arrive on FIFO2, reports leave on FIFO3.
++// (FIFO0 is held by dabao-console's BIO loader; FIFO1 is free for other users.)
++//
++// Host -> BIO, FIFO2 (once at start):
++//   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles
++// Host -> BIO, FIFO2 (every round):
++//   challenge (random word)
++// BIO -> host, FIFO3 (every round):
++//   header  = 0xB10 << 20 | (seq & 0xFF) << 12 | mismatch_mask (12 bits)
++//   n_lines timing words = line << 28 | edge << 27 | delay (27 bits, 0x7FFFFFF = timeout)
++
++#define MAXL         8
++#define COUNTER_MASK 0x3FFFFFFF
++#define DELAY_MAX    0x7FFFFFF
++#define DISCHARGE    256 // cycles a single-pin line is held low before timing
++
++// Arrays live at fixed addresses below the stack (sp starts at 0x1000). Letting
++// the linker place them produced `addi rX, rX, 0x1d4`, whose immediate aliases
++// rs2 = x20 (wait-quantum) on the BIO: erratum "BUG2 phantom-rs2". Fixed,
++// 64-byte-aligned bases keep every address immediate clear of that pattern.
++#define drive  ((volatile uint32_t *)0x0C00)
++#define sense  ((volatile uint32_t *)0x0C40)
++#define delays ((volatile uint32_t *)0x0C80)
++
++#define POLL1(cond) if (cond) goto arrived;
++#define POLL8(cond) POLL1(cond) POLL1(cond) POLL1(cond) POLL1(cond) \
++                    POLL1(cond) POLL1(cond) POLL1(cond) POLL1(cond)
++
++static inline __attribute__((always_inline)) uint32_t elapsed(uint32_t from) {
++    return (aclk_counter() - from) & COUNTER_MASK;
++}
++
++static void spin(uint32_t cycles) {
++    uint32_t t0 = aclk_counter();
++    while (elapsed(t0) < cycles) {}
++}
++
++void main(void) {
++    uint32_t n = pop_fifo2();
++    if (n > MAXL) n = MAXL;
++    uint32_t diff_drive = 0, all_sense = 0, single = 0, single_pins = 0;
++    for (uint32_t i = 0; i < n; i++) drive[i] = pop_fifo2();
++    for (uint32_t i = 0; i < n; i++) {
++        sense[i] = pop_fifo2();
++        all_sense |= sense[i];
++        if (sense[i] == drive[i]) { single |= 1u << i; single_pins |= sense[i]; }
++        else diff_drive |= drive[i];
++    }
++    uint32_t settle = pop_fifo2();
++    uint32_t timeout = pop_fifo2();
++
++    set_gpio_mask(diff_drive | all_sense);
++    set_input_pins(all_sense);
++    set_output_pins(diff_drive);
++    clear_gpio_pins_n(~diff_drive); // start with every driven line low
++
++    uint32_t seq = 0;
++    while (1) {
++        uint32_t challenge = pop_fifo2(); // blocks until the host supplies fresh randomness
++
++        // ---- 1. static challenge/response (two-pin lines only) ----
++        uint32_t hi = 0;
++        for (uint32_t i = 0; i < n; i++) {
++            if (!((single >> i) & 1) && ((challenge >> i) & 1)) hi |= drive[i];
++        }
++        set_gpio_pins(hi);
++        clear_gpio_pins_n(~(diff_drive & ~hi));
++        spin(settle);
++        uint32_t pins = read_gpio_pins();
++        uint32_t mismatch = 0;
++        for (uint32_t i = 0; i < n; i++) {
++            if ((single >> i) & 1) continue;
++            uint32_t want = (challenge >> i) & 1;
++            uint32_t got = (pins & sense[i]) ? 1 : 0;
++            if (want != got) mismatch |= (1u << i);
++        }
++
++        // ---- 2. per-line edge timing ----
++        uint32_t edges = 0;
++        for (uint32_t i = 0; i < n; i++) {
++            uint32_t s = sense[i];
++            uint32_t edge, t0;
++            if ((single >> i) & 1) {
++                // discharge the pad, then release it to the pull-up and time the rise
++                edge = 1;
++                clear_gpio_pins_n(~s);
++                set_output_pins(s);
++                spin(DISCHARGE);
++                t0 = aclk_counter();
++                set_input_pins(s);
++            } else {
++                edge = ((challenge >> i) & 1) ^ 1; // toggle away from the static level
++                t0 = aclk_counter();
++                if (edge) set_gpio_pins(drive[i]); else clear_gpio_pins_n(~drive[i]);
++            }
++            // Unrolled: 8 bare pin samples (read/and/branch, ~10 fabric cycles
++            // each) between timeout checks, so the timestamp resolution is one
++            // sample rather than one sample + the timeout arithmetic.
++            if (edge) {
++                while (1) {
++                    POLL8(read_gpio_pins() & s);
++                    if (elapsed(t0) > timeout) break;
++                }
++            } else {
++                while (1) {
++                    POLL8(!(read_gpio_pins() & s));
++                    if (elapsed(t0) > timeout) break;
++                }
++            }
++        arrived:;
++            uint32_t d = elapsed(t0);
++            if (d > timeout) d = DELAY_MAX;
++            delays[i] = d;
++            if (edge) edges |= (1u << i);
++        }
++
++        push_fifo3((0xB10u << 20) | ((seq & 0xFF) << 12) | (mismatch & 0xFFF));
++        for (uint32_t i = 0; i < n; i++) {
++            push_fifo3((i << 28) | (((edges >> i) & 1) << 27) | (delays[i] & DELAY_MAX));
++        }
++        seq++;
++    }
++}
+diff --git a/libs/bio-lib/src/c/mesh/mesh.rs b/libs/bio-lib/src/c/mesh/mesh.rs
+new file mode 100644
+index 000000000..bdbac14df
+--- /dev/null
++++ b/libs/bio-lib/src/c/mesh/mesh.rs
+@@ -0,0 +1,456 @@
++// AUTOGENERATED CODE on 2026-12-13T20:45:49.251203 - do not edit directly!
++
++use bao1x_api::bio_code_aligned;
++
++#[rustfmt::skip]
++bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
++    "20:", // _start: @_start
++    // --- inline asm begin ---
++    "lui	sp, 1",
++    "j	21f",
++    // --- inline asm end ---
++    "21:", // main: @main
++    "addi	sp, sp, -64",
++    "sw	ra, 60(sp)", // 4-byte Folded Spill
++    "sw	s0, 56(sp)", // 4-byte Folded Spill
++    "sw	s1, 52(sp)", // 4-byte Folded Spill
++    // --- inline asm begin ---
++    "mv	ra, x18",
++    // --- inline asm end ---
++    "li	a0, 8",
++    "mv	a2, ra",
++    "bltu	ra, a0, 22f",
++    "li	a2, 8",
++    "22:", // .LBB1_2
++    "sw	a2, 40(sp)", // 4-byte Folded Spill
++    "beqz	ra, 27f",
++    "slli	a2, a2, 2",
++    "li	a0, 3",
++    "slli	a0, a0, 10",
++    "add	a2, a2, a0",
++    "23:", // .LBB1_4: =>This Inner Loop Header: Depth=1
++    // --- inline asm begin ---
++    "mv	a3, x18",
++    // --- inline asm end ---
++    "sw	a3, 0(a0)",
++    "addi	a0, a0, 4",
++    "bne	a0, a2, 23b",
++    "li	t2, 0",
++    "li	a3, 0",
++    "sw	zero, 44(sp)", // 4-byte Folded Spill
++    "li	a4, 0",
++    "li	a5, 3",
++    "lui	a2, 1",
++    "slli	a5, a5, 10",
++    "addi	s1, a2, -960",
++    "li	t0, 1",
++    "24:", // .LBB1_6: =>This Inner Loop Header: Depth=1
++    // --- inline asm begin ---
++    "mv	a2, x18",
++    // --- inline asm end ---
++    "sw	a2, 0(s1)",
++    "lw	s0, 0(s1)",
++    "lw	a2, 0(s1)",
++    "lw	a0, 0(a5)",
++    "bne	a2, a0, 25f",
++    // in Loop: Header=BB1_6 Depth=1
++    "lw	zero, 0(s1)",
++    "sll	a0, t0, a4",
++    "lw	a1, 44(sp)", // 4-byte Folded Reload
++    "or	a1, a1, a0",
++    "sw	a1, 44(sp)", // 4-byte Folded Spill
++    "j	26f",
++    "25:", // .LBB1_8: in Loop: Header=BB1_6 Depth=1
++    "lw	a0, 0(a5)",
++    "or	t2, a0, t2",
++    "26:", // .LBB1_9: in Loop: Header=BB1_6 Depth=1
++    "or	a3, a3, s0",
++    "addi	a4, a4, 1",
++    "addi	a5, a5, 4",
++    "addi	s1, s1, 4",
++    "lw	a0, 40(sp)", // 4-byte Folded Reload
++    "bne	a0, a4, 24b",
++    "j	28f",
++    "27:", // .LBB1_10
++    "sw	zero, 44(sp)", // 4-byte Folded Spill
++    "li	a3, 0",
++    "li	t2, 0",
++    "28:", // .LBB1_11
++    "sw	zero, 32(sp)", // 4-byte Folded Spill
++    "lui	s1, 262144",
++    // --- inline asm begin ---
++    "mv	t0, x18",
++    // --- inline asm end ---
++    // --- inline asm begin ---
++    "mv	t1, x18",
++    // --- inline asm end ---
++    "or	a2, t2, a3",
++    "not	a0, t2",
++    "li	a4, 25",
++    "lui	s0, 1",
++    // --- inline asm begin ---
++    "mv	x26, a2",
++    // --- inline asm end ---
++    "addi	s1, s1, -1",
++    "slli	a4, a4, 7",
++    "sw	a4, 20(sp)", // 4-byte Folded Spill
++    "addi	a2, s0, -960",
++    "sw	a2, 16(sp)", // 4-byte Folded Spill
++    // --- inline asm begin ---
++    "mv	x25, a3",
++    // --- inline asm end ---
++    // --- inline asm begin ---
++    "mv	x24, t2",
++    // --- inline asm end ---
++    "sw	a0, 24(sp)", // 4-byte Folded Spill
++    // --- inline asm begin ---
++    "mv	x23, a0",
++    // --- inline asm end ---
++    "lui	a0, 32768",
++    "addi	a0, a0, -1",
++    "sw	a0, 36(sp)", // 4-byte Folded Spill
++    "li	a0, 3",
++    "slli	a0, a0, 10",
++    "sw	a0, 12(sp)", // 4-byte Folded Spill
++    "lw	t2, 44(sp)", // 4-byte Folded Reload
++    "lw	a5, 40(sp)", // 4-byte Folded Reload
++    "sw	t0, 28(sp)", // 4-byte Folded Spill
++    "sw	ra, 8(sp)", // 4-byte Folded Spill
++    "29:", // .LBB1_12: =>This Loop Header: Depth=1
++    // Child Loop BB1_14 Depth 2
++    // Child Loop BB1_20 Depth 2
++    // Child Loop BB1_23 Depth 2
++    // Child Loop BB1_27 Depth 2
++    // Child Loop BB1_29 Depth 3
++    // Child Loop BB1_42 Depth 3
++    // Child Loop BB1_31 Depth 3
++    // Child Loop BB1_60 Depth 2
++    // --- inline asm begin ---
++    "mv	a0, x18",
++    // --- inline asm end ---
++    "sw	a0, 48(sp)", // 4-byte Folded Spill
++    "beqz	ra, 32f",
++    // in Loop: Header=BB1_12 Depth=1
++    "li	a3, 0",
++    "li	a0, 0",
++    "lw	a4, 12(sp)", // 4-byte Folded Reload
++    "30:", // .LBB1_14: Parent Loop BB1_12 Depth=1
++    // =>  This Inner Loop Header: Depth=2
++    "li	a2, 1",
++    "sll	a1, a2, a3",
++    "and	s0, a1, t2",
++    "bnez	s0, 31f",
++    // in Loop: Header=BB1_14 Depth=2
++    "lw	a2, 48(sp)", // 4-byte Folded Reload
++    "and	a2, a2, a1",
++    "beqz	a2, 31f",
++    // in Loop: Header=BB1_14 Depth=2
++    "lw	a2, 0(a4)",
++    "or	a0, a0, a2",
++    "31:", // .LBB1_17: in Loop: Header=BB1_14 Depth=2
++    "addi	a3, a3, 1",
++    "addi	a4, a4, 4",
++    "beq	a5, a3, 33f",
++    "j	30b",
++    "32:", // .LBB1_18: in Loop: Header=BB1_12 Depth=1
++    "li	a0, 0",
++    "33:", // .LBB1_19: in Loop: Header=BB1_12 Depth=1
++    // --- inline asm begin ---
++    "mv	x22, a0",
++    // --- inline asm end ---
++    "lw	a2, 24(sp)", // 4-byte Folded Reload
++    "or	a0, a0, a2",
++    // --- inline asm begin ---
++    "mv	x23, a0",
++    // --- inline asm end ---
++    // --- inline asm begin ---
++    "mv	a0, x31",
++    // --- inline asm end ---
++    "34:", // .LBB1_20: Parent Loop BB1_12 Depth=1
++    // =>  This Inner Loop Header: Depth=2
++    // --- inline asm begin ---
++    "mv	a2, x31",
++    // --- inline asm end ---
++    "sub	a2, a2, a0",
++    "and	a2, a2, s1",
++    "bltu	a2, t0, 34b",
++    // in Loop: Header=BB1_12 Depth=1
++    // --- inline asm begin ---
++    "mv	t0, x21",
++    // --- inline asm end ---
++    "beqz	ra, 47f",
++    // in Loop: Header=BB1_12 Depth=1
++    "li	a3, 0",
++    "li	s0, 0",
++    "lw	a4, 16(sp)", // 4-byte Folded Reload
++    "35:", // .LBB1_23: Parent Loop BB1_12 Depth=1
++    // =>  This Inner Loop Header: Depth=2
++    "li	a0, 1",
++    "sll	a2, a0, a3",
++    "and	a0, a2, t2",
++    "bnez	a0, 36f",
++    // in Loop: Header=BB1_23 Depth=2
++    "lw	a0, 0(a4)",
++    "lw	a1, 48(sp)", // 4-byte Folded Reload
++    "srl	a1, a1, a3",
++    "and	a0, a0, t0",
++    "seqz	a0, a0",
++    "xor	a0, a0, a1",
++    "andi	a0, a0, 1",
++    "addi	a0, a0, -1",
++    "and	a0, a0, a2",
++    "or	s0, s0, a0",
++    "36:", // .LBB1_25: in Loop: Header=BB1_23 Depth=2
++    "addi	a3, a3, 1",
++    "addi	a4, a4, 4",
++    "bne	a5, a3, 35b",
++    // in Loop: Header=BB1_12 Depth=1
++    "li	a3, 0",
++    "li	t0, 0",
++    // ERRATA BUG2 patch: slli	s0, s0, 20 (shamt=20)
++    "slli s0, s0, 19",
++    "slli s0, s0, 1",
++    // ERRATA BUG2 patch: srli	a4, s0, 20 (shamt=20)
++    "srli a4, s0, 19",
++    "srli a4, a4, 1",
++    "37:", // .LBB1_27: Parent Loop BB1_12 Depth=1
++    // =>  This Loop Header: Depth=2
++    // Child Loop BB1_29 Depth 3
++    // Child Loop BB1_42 Depth 3
++    // Child Loop BB1_31 Depth 3
++    "slli	a0, a3, 2",
++    "addi	t2, a0, 2047",
++    "lw	s0, 1089(t2)",
++    "li	a0, 1",
++    "sll	ra, a0, a3",
++    "lw	a0, 44(sp)", // 4-byte Folded Reload
++    "and	a0, ra, a0",
++    "beqz	a0, 40f",
++    // in Loop: Header=BB1_27 Depth=2
++    "not	a0, s0",
++    // --- inline asm begin ---
++    "mv	x23, a0",
++    // --- inline asm end ---
++    // --- inline asm begin ---
++    "mv	x24, s0",
++    // --- inline asm end ---
++    // --- inline asm begin ---
++    "mv	a0, x31",
++    // --- inline asm end ---
++    "38:", // .LBB1_29: Parent Loop BB1_12 Depth=1
++    // Parent Loop BB1_27 Depth=2
++    // =>    This Inner Loop Header: Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x31",
++    // --- inline asm end ---
++    "sub	a1, a1, a0",
++    "addi	a2, s1, -255",
++    "and	a1, a1, a2",
++    "beqz	a1, 38b",
++    // in Loop: Header=BB1_27 Depth=2
++    // --- inline asm begin ---
++    "mv	a0, x31",
++    // --- inline asm end ---
++    // --- inline asm begin ---
++    "mv	x25, s0",
++    // --- inline asm end ---
++    "39:", // .LBB1_31: Parent Loop BB1_12 Depth=1
++    // Parent Loop BB1_27 Depth=2
++    // =>    This Inner Loop Header: Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "bnez	a1, 43f",
++    // in Loop: Header=BB1_31 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x31",
++    // --- inline asm end ---
++    "sub	a1, a1, a0",
++    "and	a1, a1, s1",
++    "bgeu	t1, a1, 39b",
++    "j	43f",
++    "40:", // .LBB1_40: in Loop: Header=BB1_27 Depth=2
++    // --- inline asm begin ---
++    "mv	a0, x31",
++    // --- inline asm end ---
++    "lw	a2, 1025(t2)",
++    "lw	a1, 48(sp)", // 4-byte Folded Reload
++    "and	a1, ra, a1",
++    "beqz	a1, 45f",
++    // in Loop: Header=BB1_27 Depth=2
++    "not	a1, a2",
++    // --- inline asm begin ---
++    "mv	x23, a1",
++    // --- inline asm end ---
++    "41:", // .LBB1_42: Parent Loop BB1_12 Depth=1
++    // Parent Loop BB1_27 Depth=2
++    // =>    This Inner Loop Header: Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x21",
++    // --- inline asm end ---
++    "and	a1, a1, s0",
++    "beqz	a1, 42f",
++    // in Loop: Header=BB1_42 Depth=3
++    // --- inline asm begin ---
++    "mv	a1, x31",
++    // --- inline asm end ---
++    "sub	a1, a1, a0",
++    "and	a1, a1, s1",
++    "bgeu	t1, a1, 41b",
++    "42:", // .LBB1_51: in Loop: Header=BB1_27 Depth=2
++    "li	ra, 0",
++    "43:", // .LBB1_52: in Loop: Header=BB1_27 Depth=2
++    // --- inline asm begin ---
++    "mv	a1, x31",
++    // --- inline asm end ---
++    "sub	a0, a1, a0",
++    "and	a0, a0, s1",
++    "bgeu	t1, a0, 44f",
++    // in Loop: Header=BB1_27 Depth=2
++    "lw	a0, 36(sp)", // 4-byte Folded Reload
++    "44:", // .LBB1_54: in Loop: Header=BB1_27 Depth=2
++    "sw	a0, 1153(t2)",
++    "addi	a3, a3, 1",
++    "or	t0, ra, t0",
++    "lw	a5, 40(sp)", // 4-byte Folded Reload
++    "bne	a3, a5, 37b",
++    "j	46f",
++    "45:", // .LBB1_55: in Loop: Header=BB1_27 Depth=2
++    // --- inline asm begin ---
++    "mv	x22, a2",
++    // --- inline asm end ---
++    "j	39b",
++    "46:", // .LBB1_56: in Loop: Header=BB1_12 Depth=1
++    "lw	ra, 8(sp)", // 4-byte Folded Reload
++    "j	48f",
++    "47:", // .LBB1_57: in Loop: Header=BB1_12 Depth=1
++    "li	a4, 0",
++    "li	t0, 0",
++    "48:", // .LBB1_58: in Loop: Header=BB1_12 Depth=1
++    "lw	t2, 32(sp)", // 4-byte Folded Reload
++    "slli	a0, t2, 24",
++    "srli	a0, a0, 12",
++    "lui	a1, 724992",
++    "or	a1, a1, a4",
++    "or	a0, a0, a1",
++    // --- inline asm begin ---
++    "mv	x19, a0",
++    // --- inline asm end ---
++    "lui	s0, 65536",
++    "beqz	ra, 50f",
++    // in Loop: Header=BB1_12 Depth=1
++    "li	a0, 0",
++    "li	a3, 0",
++    // ERRATA BUG2 patch: lw	a4, 20(sp) (offset=20,bits[4:0]=20)  // 4-byte Folded Reload
++    "addi sp, sp, -4",
++    "lw a4, 24(sp)",
++    "addi sp, sp, 4",
++    "49:", // .LBB1_60: Parent Loop BB1_12 Depth=1
++    // =>  This Inner Loop Header: Depth=2
++    "lw	a1, 0(a4)",
++    "srl	a2, t0, a3",
++    "slli	a2, a2, 31",
++    "srli	a2, a2, 4",
++    "slli	a1, a1, 5",
++    "srli	a1, a1, 5",
++    "or	a1, a1, a2",
++    "add	a1, a1, a0",
++    // --- inline asm begin ---
++    "mv	x19, a1",
++    // --- inline asm end ---
++    "addi	a3, a3, 1",
++    "addi	a4, a4, 4",
++    "add	a0, a0, s0",
++    "bne	a5, a3, 49b",
++    "50:", // .LBB1_61: in Loop: Header=BB1_12 Depth=1
++    "addi	t2, t2, 1",
++    "sw	t2, 32(sp)", // 4-byte Folded Spill
++    "lw	t2, 44(sp)", // 4-byte Folded Reload
++    "lw	t0, 28(sp)", // 4-byte Folded Reload
++    "j	29b"
++);
+diff --git a/libs/bio-lib/src/c/mesh/mod.rs b/libs/bio-lib/src/c/mesh/mod.rs
+new file mode 100644
+index 000000000..bec0dbf57
+--- /dev/null
++++ b/libs/bio-lib/src/c/mesh/mod.rs
+@@ -0,0 +1,238 @@
++//! BIO active tamper mesh driver.
++//!
++//! One BIO core drives fresh random challenges through external wire loops
++//! ("lines") and times each loop's edge response to within one 700 MHz fabric
++//! cycle. See `main.c` for the BIO side and the wire protocol.
++//!
++//! The driver is deliberately policy-free: it hands back raw per-round
++//! reports. Enrollment, thresholds and the zeroize decision live in the
++//! caller (the `mesh` console command / vault service), so the same policy
++//! code can be tested against the RTL co-simulation in `biomesh/sim`.
++mod mesh;
++use std::time::{Duration, Instant};
++
++use arbitrary_int::u5;
++use bao1x_api::bio::*;
++use bao1x_api::bio_resources::*;
++use bao1x_api::{IoSetup, IoxDir, IoxEnable, IoxFunction};
++use bao1x_hal::bio::{Bio, CoreCsr};
++pub use mesh::*;
++use utralib::utra::bio_bdma;
++
++pub const MAX_LINES: usize = 8;
++pub const DELAY_TIMEOUT: u32 = 0x7FF_FFFF;
++const HEADER_TAG: u32 = 0xB10;
++/// fabric clock the BIO's x31 counter runs on
++pub const FCLK_HZ: u32 = 700_000_000;
++
++/// One mesh line. `drive == sense` makes it a single-pin line (a pad that is
++/// discharged then timed while the internal pull-up recharges it).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct MeshLine {
++    pub drive: u8,
++    pub sense: u8,
++}
++
++impl MeshLine {
++    pub fn single(pin: u8) -> Self { Self { drive: pin, sense: pin } }
++
++    pub fn pair(drive: u8, sense: u8) -> Self { Self { drive, sense } }
++
++    pub fn is_single(&self) -> bool { self.drive == self.sense }
++}
++
++#[derive(Debug, Clone)]
++pub struct MeshReport {
++    pub seq: u8,
++    pub challenge: u32,
++    /// bit i set: line i read back the wrong static level
++    pub mismatch: u16,
++    /// fabric cycles from drive edge to sense edge, DELAY_TIMEOUT if it never arrived
++    pub delays: Vec<u32>,
++    /// bit i set: line i was timed on a rising edge
++    pub edges: u32,
++}
++
++impl MeshReport {
++    pub fn delay_ns(&self, i: usize) -> Option<f32> {
++        let d = self.delays[i];
++        if d >= DELAY_TIMEOUT { None } else { Some(d as f32 * 1e9 / FCLK_HZ as f32) }
++    }
++}
++
++#[derive(Debug)]
++pub enum MeshError {
++    Bio(BioError),
++    Resource(ResourceError),
++    BadConfig,
++    Timeout,
++    Desync(u32),
++}
++
++impl From<BioError> for MeshError {
++    fn from(e: BioError) -> Self { MeshError::Bio(e) }
++}
++
++impl From<ResourceError> for MeshError {
++    fn from(e: ResourceError) -> Self { MeshError::Resource(e) }
++}
++
++pub struct Mesh {
++    bio_ss: Bio,
++    lines: Vec<MeshLine>,
++    pins: Vec<u8>,
++    _tx_handle: CoreHandle,
++    _rx_handle: CoreHandle,
++    tx: CoreCsr,
++    rx: CoreCsr,
++    resource_grant: ResourceGrant,
++}
++
++impl Resources for Mesh {
++    fn resource_spec() -> ResourceSpec {
++        ResourceSpec {
++            claimer: "BIO tamper mesh".to_string(),
++            cores: vec![CoreRequirement::Any],
++            // FIFO0 belongs to dabao-console's BIO loader
++            fifos: vec![Fifo::Fifo2, Fifo::Fifo3],
++            static_pins: vec![],
++            dynamic_pin_count: MAX_LINES as u8,
++        }
++    }
++}
++
++impl Drop for Mesh {
++    fn drop(&mut self) {
++        for &core in self.resource_grant.cores.iter() {
++            self.bio_ss.de_init_core(core).ok();
++        }
++        for &p in self.pins.iter() {
++            self.bio_ss.release_dynamic_pin(p, &Mesh::resource_spec().claimer).ok();
++        }
++        self.bio_ss.release_resources(self.resource_grant.grant_id).ok();
++    }
++}
++
++impl Mesh {
++    /// `settle` and `timeout` are in 700 MHz fabric cycles.
++    pub fn new(lines: &[MeshLine], settle: u32, timeout: u32) -> Result<Self, MeshError> {
++        if lines.is_empty() || lines.len() > MAX_LINES {
++            return Err(MeshError::BadConfig);
++        }
++        let mut pins: Vec<u8> = Vec::new();
++        for l in lines {
++            for p in [l.drive, l.sense] {
++                if p > 31 {
++                    return Err(MeshError::BadConfig);
++                }
++                if !pins.contains(&p) {
++                    pins.push(p);
++                }
++            }
++        }
++        if pins.len() > MAX_LINES {
++            return Err(MeshError::BadConfig);
++        }
++
++        // Pads: GPIO function, schmitt trigger on, pull-up on. The pull-up is
++        // what recharges single-pin lines and what a cut two-pin line floats to.
++        let iox = bao1x_api::iox::IoxHal::new();
++        for &p in pins.iter() {
++            let (port, pin) = bio_bit_to_port_and_pin(u5::new(p));
++            let is_sense = lines.iter().any(|l| l.sense == p);
++            iox.setup_pin(
++                port,
++                pin,
++                Some(if is_sense { IoxDir::Input } else { IoxDir::Output }),
++                Some(IoxFunction::Gpio),
++                Some(IoxEnable::Enable),
++                Some(IoxEnable::Enable),
++                None,
++                None,
++            );
++        }
++
++        let mut bio_ss = Bio::new();
++        let resource_grant = bio_ss.claim_resources(&Self::resource_spec())?;
++        // The core clock divider only sets the quantum; timing comes from x31.
++        let config = CoreConfig { clock_mode: ClockMode::FixedDivider(0, 0) };
++        bio_ss.init_core(resource_grant.cores[0], mesh_bio_code(), config)?;
++
++        let mut io_config = IoConfig::default();
++        for &p in pins.iter() {
++            bio_ss.claim_dynamic_pin(p, &Mesh::resource_spec().claimer)?;
++            io_config.mapped |= 1 << p as u32;
++        }
++        io_config.mode = IoConfigMode::SetOnly;
++        bio_ss.setup_io_config(io_config).unwrap();
++
++        // safety: the handles are stored in the object alongside their CSR views
++        let tx_handle = unsafe { bio_ss.get_core_handle(Fifo::Fifo2) }?.expect("Didn't get FIFO2 handle");
++        let rx_handle = unsafe { bio_ss.get_core_handle(Fifo::Fifo3) }?.expect("Didn't get FIFO3 handle");
++        let mut tx = CoreCsr::from_handle(&tx_handle);
++        let rx = CoreCsr::from_handle(&rx_handle);
++
++        bio_ss.set_core_run_state(&resource_grant, true);
++
++        // configuration block (FIFO is 8 deep; the core drains it as we write)
++        let mut cfg: Vec<u32> = vec![lines.len() as u32];
++        cfg.extend(lines.iter().map(|l| 1u32 << l.drive));
++        cfg.extend(lines.iter().map(|l| 1u32 << l.sense));
++        cfg.push(settle);
++        cfg.push(timeout);
++        for w in cfg {
++            let start = Instant::now();
++            while tx.csr.rf(bio_bdma::SFR_FLEVEL_PCLK_REGFIFO_LEVEL2) >= 7 {
++                if start.elapsed() > Duration::from_millis(100) {
++                    return Err(MeshError::Timeout);
++                }
++            }
++            tx.csr.wo(bio_bdma::SFR_TXF2, w);
++        }
++
++        Ok(Self {
++            bio_ss,
++            lines: lines.to_vec(),
++            pins,
++            tx,
++            rx,
++            _tx_handle: tx_handle,
++            _rx_handle: rx_handle,
++            resource_grant,
++        })
++    }
++
++    pub fn lines(&self) -> &[MeshLine] { &self.lines }
++
++    fn pop(&mut self, deadline: Instant) -> Result<u32, MeshError> {
++        while self.rx.csr.rf(bio_bdma::SFR_FLEVEL_PCLK_REGFIFO_LEVEL3) == 0 {
++            if Instant::now() > deadline {
++                return Err(MeshError::Timeout);
++            }
++        }
++        Ok(self.rx.csr.r(bio_bdma::SFR_RXF3))
++    }
++
++    /// Run one probe round with a fresh challenge (use the TRNG!).
++    pub fn round(&mut self, challenge: u32, timeout: Duration) -> Result<MeshReport, MeshError> {
++        let deadline = Instant::now() + timeout;
++        self.tx.csr.wo(bio_bdma::SFR_TXF2, challenge);
++        let hdr = self.pop(deadline)?;
++        if hdr >> 20 != HEADER_TAG {
++            return Err(MeshError::Desync(hdr));
++        }
++        let mut delays = Vec::with_capacity(self.lines.len());
++        let mut edges = 0u32;
++        for i in 0..self.lines.len() {
++            let w = self.pop(deadline)?;
++            if (w >> 28) as usize != i {
++                return Err(MeshError::Desync(w));
++            }
++            if (w >> 27) & 1 != 0 {
++                edges |= 1 << i;
++            }
++            delays.push(w & DELAY_TIMEOUT);
++        }
++        Ok(MeshReport { seq: ((hdr >> 12) & 0xFF) as u8, challenge, mismatch: (hdr & 0xFFF) as u16, delays, edges })
++    }
++}
+diff --git a/libs/bio-lib/src/c/mod.rs b/libs/bio-lib/src/c/mod.rs
+index b899bfd32..190ba53d2 100644
+--- a/libs/bio-lib/src/c/mod.rs
++++ b/libs/bio-lib/src/c/mod.rs
+@@ -2,6 +2,8 @@
+ pub mod colorwheel;
+ #[cfg(feature = "c-math-test")]
+ pub mod math_test;
++#[cfg(feature = "c-mesh")]
++pub mod mesh;
+ 
+ /// 19-bit signed integer + 12-bit fraction
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+-- 
+2.54.0 (Apple Git-157)
+
