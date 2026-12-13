@@ -27,13 +27,14 @@
 //
 // FIFOs: each BIO FIFO bank is a single shared queue -- a word the BIO pushes
 // can be popped back by the BIO itself. So requests and responses use
-// different banks: challenges arrive on FIFO0, reports leave on FIFO1.
+// different banks: challenges arrive on FIFO2, reports leave on FIFO3.
+// (FIFO0 is held by dabao-console's BIO loader; FIFO1 is free for other users.)
 //
-// Host -> BIO, FIFO0 (once at start):
+// Host -> BIO, FIFO2 (once at start):
 //   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles
-// Host -> BIO, FIFO0 (every round):
+// Host -> BIO, FIFO2 (every round):
 //   challenge (random word)
-// BIO -> host, FIFO1 (every round):
+// BIO -> host, FIFO3 (every round):
 //   header  = 0xB10 << 20 | (seq & 0xFF) << 12 | mismatch_mask (12 bits)
 //   n_lines timing words = line << 28 | edge << 27 | delay (27 bits, 0x7FFFFFF = timeout)
 
@@ -64,18 +65,18 @@ static void spin(uint32_t cycles) {
 }
 
 void main(void) {
-    uint32_t n = pop_fifo0();
+    uint32_t n = pop_fifo2();
     if (n > MAXL) n = MAXL;
     uint32_t diff_drive = 0, all_sense = 0, single = 0, single_pins = 0;
-    for (uint32_t i = 0; i < n; i++) drive[i] = pop_fifo0();
+    for (uint32_t i = 0; i < n; i++) drive[i] = pop_fifo2();
     for (uint32_t i = 0; i < n; i++) {
-        sense[i] = pop_fifo0();
+        sense[i] = pop_fifo2();
         all_sense |= sense[i];
         if (sense[i] == drive[i]) { single |= 1u << i; single_pins |= sense[i]; }
         else diff_drive |= drive[i];
     }
-    uint32_t settle = pop_fifo0();
-    uint32_t timeout = pop_fifo0();
+    uint32_t settle = pop_fifo2();
+    uint32_t timeout = pop_fifo2();
 
     set_gpio_mask(diff_drive | all_sense);
     set_input_pins(all_sense);
@@ -84,7 +85,7 @@ void main(void) {
 
     uint32_t seq = 0;
     while (1) {
-        uint32_t challenge = pop_fifo0(); // blocks until the host supplies fresh randomness
+        uint32_t challenge = pop_fifo2(); // blocks until the host supplies fresh randomness
 
         // ---- 1. static challenge/response (two-pin lines only) ----
         uint32_t hi = 0;
@@ -142,9 +143,9 @@ void main(void) {
             if (edge) edges |= (1u << i);
         }
 
-        push_fifo1((0xB10u << 20) | ((seq & 0xFF) << 12) | (mismatch & 0xFFF));
+        push_fifo3((0xB10u << 20) | ((seq & 0xFF) << 12) | (mismatch & 0xFFF));
         for (uint32_t i = 0; i < n; i++) {
-            push_fifo1((i << 28) | (((edges >> i) & 1) << 27) | (delays[i] & DELAY_MAX));
+            push_fifo3((i << 28) | (((edges >> i) & 1) << 27) | (delays[i] & DELAY_MAX));
         }
         seq++;
     }

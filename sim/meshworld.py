@@ -338,7 +338,7 @@ class MeshSim:
         self.trng = random.SystemRandom()
         n = len(world_lines)
         self.n = n
-        self.sim.fifo_write(0, n, *[1 << ln.drive_pin for ln in world_lines],
+        self.sim.fifo_write(2, n, *[1 << ln.drive_pin for ln in world_lines],
                             *[1 << ln.sense_pin for ln in world_lines], settle_cycles, timeout_cycles)
         self.det = Detector(n)
         self.recording: list[tuple[int, int]] = []     # (cycle offset, value) for replay attacks
@@ -348,7 +348,7 @@ class MeshSim:
         self._challenge()
 
     def _challenge(self):
-        self.sim.fifo_write(0, self.trng.getrandbits(32))
+        self.sim.fifo_write(2, self.trng.getrandbits(32))
         self.outstanding += 1
 
     def step(self, quantum: int = 8) -> Round | None:
@@ -360,7 +360,7 @@ class MeshSim:
             self.sim.run(quantum)
             it += 1
             if it % 16 == 0:
-                words += self.sim.drain(1)
+                words += self.sim.drain(3)
             if it > 200_000:
                 raise RuntimeError("BIO stopped reporting")
         hdr, rest = words[0], words[1:self.n + 1]
