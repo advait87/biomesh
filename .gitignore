@@ -2,3 +2,4 @@ __pycache__/
 *.fst
 *.s
 bio/*/zig-out/
+firmware/*.uf2
