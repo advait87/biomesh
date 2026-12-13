@@ -67,12 +67,12 @@ static void spin(uint32_t cycles) {
 void main(void) {
     uint32_t n = pop_fifo2();
     if (n > MAXL) n = MAXL;
-    uint32_t diff_drive = 0, all_sense = 0, single = 0, single_pins = 0;
+    uint32_t diff_drive = 0, all_sense = 0, single = 0;
     for (uint32_t i = 0; i < n; i++) drive[i] = pop_fifo2();
     for (uint32_t i = 0; i < n; i++) {
         sense[i] = pop_fifo2();
         all_sense |= sense[i];
-        if (sense[i] == drive[i]) { single |= 1u << i; single_pins |= sense[i]; }
+        if (sense[i] == drive[i]) single |= 1u << i;
         else diff_drive |= drive[i];
     }
     uint32_t settle = pop_fifo2();
@@ -108,15 +108,39 @@ void main(void) {
         uint32_t edges = 0;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t s = sense[i];
-            uint32_t edge, t0;
+            uint32_t edge, t0, d;
             if ((single >> i) & 1) {
                 // discharge the pad, then release it to the pull-up and time the rise
                 edge = 1;
                 clear_gpio_pins_n(~s);
                 set_output_pins(s);
                 spin(DISCHARGE);
+                // static check for pads: driven low, it must read low. If not,
+                // the pad is shorted high (or the drive path is broken).
+                if (read_gpio_pins() & s) mismatch |= (1u << i);
                 t0 = aclk_counter();
                 set_input_pins(s);
+                // A bare pad recharges in tens of cycles, under one poll step.
+                // Take 8 back-to-back samples (one instruction each, ~3 cycles)
+                // and interpolate the crossing inside the burst.
+                uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
+                __asm__ volatile(
+                    "mv %0, x21\n mv %1, x21\n mv %2, x21\n mv %3, x21\n"
+                    "mv %4, x21\n mv %5, x21\n mv %6, x21\n mv %7, x21\n"
+                    : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3), "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+                    :
+                    : "memory");
+                uint32_t tb = elapsed(t0);
+                // The pad only rises, so if the last sample is still low the
+                // edge hasn't come yet: go straight back to polling. Searching
+                // for the crossing first cost ~100 cycles of blind time here.
+                if (r7 & s) {
+                    uint32_t k = (r0 & s) ? 0 : (r1 & s) ? 1 : (r2 & s) ? 2 : (r3 & s) ? 3
+                               : (r4 & s) ? 4 : (r5 & s) ? 5 : (r6 & s) ? 6 : 7;
+                    d = (tb * (k + 1)) >> 3;
+                    goto store;
+                }
+                // slower than the burst: fall through to polling
             } else {
                 edge = ((challenge >> i) & 1) ^ 1; // toggle away from the static level
                 t0 = aclk_counter();
@@ -136,9 +160,10 @@ void main(void) {
                     if (elapsed(t0) > timeout) break;
                 }
             }
-        arrived:;
-            uint32_t d = elapsed(t0);
+        arrived:
+            d = elapsed(t0);
             if (d > timeout) d = DELAY_MAX;
+        store:
             delays[i] = d;
             if (edge) edges |= (1u << i);
         }

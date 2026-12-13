@@ -426,7 +426,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rounds", type=int, default=60)
     ap.add_argument("--lines", type=int, default=4)
-    ap.add_argument("--attack", default="probe", help="probe|bypass|cut|gnd|vcc|bridge|replay|ok")
+    ap.add_argument("--attack", default="ok", help="ok|probe|bypass|cut|gnd|vcc|bridge|replay")
     ap.add_argument("--line", type=int, default=1)
     ap.add_argument("--arg", type=float, default=None)
     ap.add_argument("--at", type=int, default=30, help="round at which the attack starts")
