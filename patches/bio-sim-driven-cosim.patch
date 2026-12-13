@@ -1,0 +1,112 @@
+diff --git a/Makefile b/Makefile
+index 2ac745b..eccec54 100644
+--- a/Makefile
++++ b/Makefile
+@@ -25,8 +25,9 @@ VFLAGS = --cc --exe --build -j 0 \
+          -Wno-UNOPTFLAT -Wno-TIMESCALEMOD \
+          -Wno-STMTDLY
+ 
+-CFLAGS_EXTRA = -std=c++17 -pthread -I$(CURDIR)/sim
+-LDFLAGS_EXTRA = -pthread
++BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
++CFLAGS_EXTRA = -std=c++17 -pthread -I$(CURDIR)/sim $(if $(BREW_PREFIX),-I$(BREW_PREFIX)/include)
++LDFLAGS_EXTRA = -pthread $(if $(BREW_PREFIX),-L$(BREW_PREFIX)/lib -llz4 -lz)
+ 
+ .PHONY: all build run clean json
+ 
+diff --git a/sim/sim_main.cpp b/sim/sim_main.cpp
+index 6bde11c..075f396 100644
+--- a/sim/sim_main.cpp
++++ b/sim/sim_main.cpp
+@@ -267,6 +267,7 @@ public:
+     }
+     // optional sink for machine-readable event lines (set during serve mode)
+     std::function<void(const std::string&)> event_sink;
++    bool quiet = false;   // driven co-sim: no progress bar / [mon] stdout spam
+ 
+     void sample_monitors() {
+         for (auto& m : monitors) {
+@@ -274,7 +275,7 @@ public:
+             if (m.has_bit) {
+                 uint32_t a=(m.last>>m.bit)&1, b=(cur>>m.bit)&1;
+                 if (a!=b) {
+-                    printf("[mon] cyc=%llu (%llu ps)  %s[%d]: %u -> %u\n",
++                    if (!quiet) printf("[mon] cyc=%llu (%llu ps)  %s[%d]: %u -> %u\n",
+                         (unsigned long long)cycle,(unsigned long long)time_ps,
+                         m.name.c_str(),m.bit,a,b);
+                     if (event_sink) {
+@@ -284,7 +285,7 @@ public:
+                     }
+                 }
+             } else if (cur!=m.last) {
+-                printf("[mon] cyc=%llu (%llu ps)  %s: 0x%08x -> 0x%08x\n",
++                if (!quiet) printf("[mon] cyc=%llu (%llu ps)  %s: 0x%08x -> 0x%08x\n",
+                     (unsigned long long)cycle,(unsigned long long)time_ps,
+                     m.name.c_str(),m.last,cur);
+                 if (event_sink) {
+@@ -341,6 +342,7 @@ public:
+         const uint64_t POLL=2000; const bool bar=(cycles>0);
+         auto t0=std::chrono::steady_clock::now(), tl=t0;
+         uint64_t done=0; bool trapped=false;
++        const bool bar_on = bar && !quiet;
+         while (done<cycles) {
+             tick(); done++;
+             if (done%POLL==0) {
+@@ -349,11 +351,11 @@ public:
+                     if (dbg0 & (1u<<12)) trapped=true;
+                 }
+                 auto now=std::chrono::steady_clock::now();
+-                if (bar && std::chrono::duration<double>(now-tl).count()>0.1) { draw_bar(done,cycles,t0); tl=now; }
++                if (bar_on && std::chrono::duration<double>(now-tl).count()>0.1) { draw_bar(done,cycles,t0); tl=now; }
+             }
+             if (trapped) break;
+         }
+-        if (bar) { draw_bar(done,cycles,t0); fprintf(stderr,"\n"); }
++        if (bar_on) { draw_bar(done,cycles,t0); fprintf(stderr,"\n"); }
+         return trapped;
+     }
+ 
+@@ -485,11 +487,12 @@ public:
+     // full determinism (wall-clock / socket jitter cannot affect the result).
+     // Protocol (newline text):
+     //   inject <relcycle> <pin> <val>   schedule a pin edge (no reply)
+-    //   run <n>                         advance n cycles -> reply: ran <n>
++    //   run <n>                         advance n cycles -> reply: ran <n> <abs_cycle>
+     //   fifo_drain <bank>               -> reply: drain <bank> <count>, then
+     //                                     <count> lines: sample 0x........
+     //   fifo_read  <bank> <count>       same shape, explicit count
+     //   set <pin> <val>                 immediate input (no reply)
++    //   fifo_write <bank> <w>...        push word(s) into TX FIFO (no reply)
+     //   get <signal>                    -> reply: val <signal> 0x........
+     //   stop                            end session
+     int serve_accept(int port, bool wait_for_client, int* lfd_out) {
+@@ -519,8 +522,11 @@ public:
+         if (op=="inject") { uint64_t cyc; int pin,val;
+             if (is>>cyc>>pin>>val) schedule_inject(cyc,pin,val); return false; }
+         if (op=="run") { uint64_t n=0; is>>n; run(n,false);
+-            char b[64]; snprintf(b,sizeof b,"ran %llu",(unsigned long long)n); send_line(b); return false; }
++            char b[80]; snprintf(b,sizeof b,"ran %llu %llu",(unsigned long long)n,(unsigned long long)cycle); send_line(b); return false; }
+         if (op=="set") { int pin,val; if (is>>pin>>val) set_gpio_in_bit(pin,val); return false; }
++        if (op=="fifo_write") { int bank=0; is>>bank; std::string w;   // fifo_write <bank> <word>... (no reply)
++            while (is>>w) apb_write(ports["sfr"], fifo_off(bank,true), (uint32_t)std::stoul(w,nullptr,0));
++            return false; }
+         if (op=="get") { std::string s; if (is>>s) {
+             char b[96]; snprintf(b,sizeof b,"val %s 0x%08x",s.c_str(),read_signal(s)); send_line(b);} return false; }
+         if (op=="fifo_drain" || op=="fifo_read") {
+@@ -546,6 +552,8 @@ public:
+         if (cfd < 0) { if (lfd>=0) ::close(lfd); printf("[serve] no client; stopping\n"); return; }
+         client_fd=cfd;
+         printf("[serve] driven client connected\n"); fflush(stdout);
++        event_sink = [this](const std::string& s){ send_line(s); };
++        quiet = true;
+         send_line("# bio-sim ready (driven)");
+ 
+         std::string bufd; std::string line;
+@@ -570,6 +578,7 @@ public:
+         while (!g_stop) { if (!next_line(line)) break; if (handle_driven_line(line)) break; }
+ 
+         send_line("# bye");
++        event_sink = nullptr; quiet = false;
+         ::shutdown(cfd,SHUT_RDWR); ::close(cfd); ::close(lfd); client_fd=-1;
+         printf("[serve] driven session ended (cyc=%llu)\n",(unsigned long long)cycle);
+     }

@@ -1,0 +1,4 @@
+__pycache__/
+*.fst
+*.s
+bio/*/zig-out/
