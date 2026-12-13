@@ -1,0 +1,199 @@
+{
+ "attacks": [
+  {
+   "attack": "probe",
+   "arg": 15.0,
+   "desc": "10x scope probe on the wire (+15 pF)",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 2
+  },
+  {
+   "attack": "probe",
+   "arg": 5.0,
+   "desc": "light touch / fine probe (+5 pF)",
+   "trials": 20,
+   "detected": 6,
+   "missed": 14,
+   "false_alarms": 0,
+   "rounds_median": 3.5,
+   "rounds_max": 28
+  },
+  {
+   "attack": "bypass",
+   "arg": 0.25,
+   "desc": "jumper bridging 75% of the loop",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 2
+  },
+  {
+   "attack": "cut",
+   "arg": null,
+   "desc": "wire severed",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 2
+  },
+  {
+   "attack": "gnd",
+   "arg": null,
+   "desc": "wire shorted to GND",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 2
+  },
+  {
+   "attack": "vcc",
+   "arg": null,
+   "desc": "wire shorted to 3V3",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 2
+  },
+  {
+   "attack": "bridge",
+   "arg": null,
+   "desc": "two loops shorted together",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 4
+  },
+  {
+   "attack": "replay",
+   "arg": null,
+   "desc": "loop cut, sense pin fed a recording",
+   "trials": 20,
+   "detected": 20,
+   "missed": 0,
+   "false_alarms": 0,
+   "rounds_median": 2.0,
+   "rounds_max": 2
+  }
+ ],
+ "clean": [
+  {
+   "rounds": 1500,
+   "alarms": 0,
+   "suspect_rounds": 0,
+   "armed_at": 15,
+   "round_us": 5.211428571428572
+  },
+  {
+   "rounds": 1500,
+   "alarms": 0,
+   "suspect_rounds": 0,
+   "armed_at": 15,
+   "round_us": 5.211428571428572
+  },
+  {
+   "rounds": 1500,
+   "alarms": 0,
+   "suspect_rounds": 0,
+   "armed_at": 15,
+   "round_us": 5.211428571428572
+  },
+  {
+   "rounds": 1500,
+   "alarms": 0,
+   "suspect_rounds": 0,
+   "armed_at": 15,
+   "round_us": 4.937142857142857
+  },
+  {
+   "rounds": 1500,
+   "alarms": 0,
+   "suspect_rounds": 0,
+   "armed_at": 15,
+   "round_us": 5.211428571428572
+  }
+ ],
+ "bare_touch": [
+  {
+   "extra_pf": 5.0,
+   "rounds": 2,
+   "us": 291.46285714285716,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 30.0,
+   "rounds": 2,
+   "us": 293.2,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 5.0,
+   "rounds": 2,
+   "us": 291.46285714285716,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 30.0,
+   "rounds": 2,
+   "us": 293.2,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 5.0,
+   "rounds": 2,
+   "us": 291.55428571428575,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 30.0,
+   "rounds": 2,
+   "us": 292.9257142857143,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 5.0,
+   "rounds": 2,
+   "us": 290.5485714285714,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 30.0,
+   "rounds": 2,
+   "us": 292.19428571428574,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 5.0,
+   "rounds": 2,
+   "us": 304.2628571428572,
+   "verdict": "probe (added capacitance)"
+  },
+  {
+   "extra_pf": 30.0,
+   "rounds": 2,
+   "us": 305.9085714285714,
+   "verdict": "probe (added capacitance)"
+  }
+ ],
+ "bare_clean": {
+  "rounds": 1500,
+  "alarms": 0,
+  "suspect_rounds": 0,
+  "armed_at": 15,
+  "round_us": 5.485714285714287
+ },
+ "round_us": 5.211428571428572
+}

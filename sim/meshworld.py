@@ -160,6 +160,7 @@ class BioSim:
         self.sense = {ln.sense_pin: 0 for ln in world.lines}
         self.pending: list[tuple[int, int, int]] = []    # (at_cycle, pin, val) already injected
         assert self.f.readline().startswith("# bio-sim ready")
+        self.dirs = {ln.drive_pin: 0 for ln in world.lines}
         # the RTL sees sense pins low at reset; settle them to the world's state
         self._resolve(0)
 
@@ -170,9 +171,32 @@ class BioSim:
         self.send(f"fifo_write {bank} " + " ".join(f"0x{w & 0xFFFFFFFF:x}" for w in words))
 
     def _schedule(self, at: int, pin: int, val: int):
-        rel = max(0, at - self.cycle)
-        self.send(f"inject {rel} {pin} {val}")
+        self.send(f"inject_at {at} {pin} {val}")
         self.sense[pin] = val
+
+    def _readline(self) -> list[str]:
+        """Next non-event reply. Monitor events can arrive at any point (APB
+        transactions advance the clock too), so they are handled here."""
+        while True:
+            line = self.f.readline()
+            if not line:
+                raise RuntimeError("bio-sim closed the connection")
+            parts = line.split()
+            if parts and parts[0] == "evt":      # evt <cycle> gpio_out|gpio_dir <bit> <val>
+                cyc, sig, bit, val = int(parts[1]), parts[2], int(parts[3]), int(parts[4])
+                if sig == "gpio_dir":
+                    self.dirs[bit] = val
+                else:
+                    self.levels[bit] = val
+                self._resolve(cyc, bit)
+                self._resolve_single(cyc, bit)
+                continue
+            return parts
+
+    def stats(self) -> dict:
+        self.send("stats")
+        p = self._readline()
+        return {"cycle": int(p[2]), "late_injects": int(p[4])}
 
     def _resolve(self, at_cycle: int, changed_pin: int | None = None):
         w = self.world
@@ -204,26 +228,11 @@ class BioSim:
 
     def run(self, n: int):
         self.send(f"run {n}")
-        evts = []
-        while True:
-            line = self.f.readline()
-            if not line:
-                raise RuntimeError("bio-sim closed the connection")
-            parts = line.split()
-            if parts[0] == "evt":        # evt <cycle> gpio_out|gpio_dir <bit> <val>
-                evts.append((int(parts[1]), parts[2], int(parts[3]), int(parts[4])))
-            elif parts[0] == "ran":
-                # APB transactions (fifo_write/drain) also tick the clock, so
-                # take the absolute cycle from the simulator, not our own count
-                self.cycle = int(parts[2]) if len(parts) > 2 else self.cycle + n
-                for cyc, sig, bit, val in evts:
-                    if sig == "gpio_dir":
-                        self.dirs[bit] = val
-                    else:
-                        self.levels[bit] = val
-                    self._resolve(cyc, bit)
-                    self._resolve_single(cyc, bit)
-                return
+        parts = self._readline()
+        assert parts[0] == "ran", parts
+        # APB transactions (fifo_write/drain) also tick the clock, so take the
+        # absolute cycle from the simulator rather than counting ourselves
+        self.cycle = int(parts[2])
 
     def replay_drive(self, pin: int, val: int):
         if self.sense[pin] != val:
@@ -231,9 +240,9 @@ class BioSim:
 
     def drain(self, bank: int) -> list[int]:
         self.send(f"fifo_drain {bank}")
-        hdr = self.f.readline().split()
+        hdr = self._readline()
         assert hdr[0] == "drain", hdr
-        return [int(self.f.readline().split()[1], 16) for _ in range(int(hdr[2]))]
+        return [int(self._readline()[1], 16) for _ in range(int(hdr[2]))]
 
     def close(self):
         try:
