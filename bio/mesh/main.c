@@ -19,6 +19,16 @@
 //      capacitance (slower), a bypass jumper removes most of the loop
 //      (faster), a cut never arrives (timeout).
 //
+// Single-pin lines: if a line's drive mask equals its sense mask, the line is
+// one pad (a guard trace, an enclosure foil, or just a bare pin on the board).
+// It has no static check; its timing is "discharge the pad, release it, count
+// cycles until the internal pull-up recharges it" -- the captouch principle.
+// A finger or probe on the pad adds capacitance and slows the recharge.
+//
+// FIFOs: each BIO FIFO bank is a single shared queue -- a word the BIO pushes
+// can be popped back by the BIO itself. So requests and responses use
+// different banks: challenges arrive on FIFO0, reports leave on FIFO1.
+//
 // Host -> BIO, FIFO0 (once at start):
 //   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles
 // Host -> BIO, FIFO0 (every round):
@@ -30,6 +40,7 @@
 #define MAXL         8
 #define COUNTER_MASK 0x3FFFFFFF
 #define DELAY_MAX    0x7FFFFFF
+#define DISCHARGE    256 // cycles a single-pin line is held low before timing
 
 // Arrays live at fixed addresses below the stack (sp starts at 0x1000). Letting
 // the linker place them produced `addi rX, rX, 0x1d4`, whose immediate aliases
@@ -38,6 +49,10 @@
 #define drive  ((volatile uint32_t *)0x0C00)
 #define sense  ((volatile uint32_t *)0x0C40)
 #define delays ((volatile uint32_t *)0x0C80)
+
+#define POLL1(cond) if (cond) goto arrived;
+#define POLL8(cond) POLL1(cond) POLL1(cond) POLL1(cond) POLL1(cond) \
+                    POLL1(cond) POLL1(cond) POLL1(cond) POLL1(cond)
 
 static inline __attribute__((always_inline)) uint32_t elapsed(uint32_t from) {
     return (aclk_counter() - from) & COUNTER_MASK;
@@ -51,32 +66,38 @@ static void spin(uint32_t cycles) {
 void main(void) {
     uint32_t n = pop_fifo0();
     if (n > MAXL) n = MAXL;
-    uint32_t all_drive = 0, all_sense = 0;
-    for (uint32_t i = 0; i < n; i++) { drive[i] = pop_fifo0(); all_drive |= drive[i]; }
-    for (uint32_t i = 0; i < n; i++) { sense[i] = pop_fifo0(); all_sense |= sense[i]; }
+    uint32_t diff_drive = 0, all_sense = 0, single = 0, single_pins = 0;
+    for (uint32_t i = 0; i < n; i++) drive[i] = pop_fifo0();
+    for (uint32_t i = 0; i < n; i++) {
+        sense[i] = pop_fifo0();
+        all_sense |= sense[i];
+        if (sense[i] == drive[i]) { single |= 1u << i; single_pins |= sense[i]; }
+        else diff_drive |= drive[i];
+    }
     uint32_t settle = pop_fifo0();
     uint32_t timeout = pop_fifo0();
 
-    set_gpio_mask(all_drive | all_sense);
+    set_gpio_mask(diff_drive | all_sense);
     set_input_pins(all_sense);
-    set_output_pins(all_drive);
-    clear_gpio_pins_n(~all_drive); // start with every line low
+    set_output_pins(diff_drive);
+    clear_gpio_pins_n(~diff_drive); // start with every driven line low
 
     uint32_t seq = 0;
     while (1) {
         uint32_t challenge = pop_fifo0(); // blocks until the host supplies fresh randomness
 
-        // ---- 1. static challenge/response ----
+        // ---- 1. static challenge/response (two-pin lines only) ----
         uint32_t hi = 0;
         for (uint32_t i = 0; i < n; i++) {
-            if ((challenge >> i) & 1) hi |= drive[i];
+            if (!((single >> i) & 1) && ((challenge >> i) & 1)) hi |= drive[i];
         }
         set_gpio_pins(hi);
-        clear_gpio_pins_n(~(all_drive & ~hi));
+        clear_gpio_pins_n(~(diff_drive & ~hi));
         spin(settle);
         uint32_t pins = read_gpio_pins();
         uint32_t mismatch = 0;
         for (uint32_t i = 0; i < n; i++) {
+            if ((single >> i) & 1) continue;
             uint32_t want = (challenge >> i) & 1;
             uint32_t got = (pins & sense[i]) ? 1 : 0;
             if (want != got) mismatch |= (1u << i);
@@ -85,17 +106,37 @@ void main(void) {
         // ---- 2. per-line edge timing ----
         uint32_t edges = 0;
         for (uint32_t i = 0; i < n; i++) {
-            uint32_t edge = ((challenge >> i) & 1) ^ 1; // toggle away from the static level
             uint32_t s = sense[i];
-            uint32_t t0 = aclk_counter();
-            if (edge) set_gpio_pins(drive[i]); else clear_gpio_pins_n(~drive[i]);
-            uint32_t d;
-            if (edge) {
-                while (!(read_gpio_pins() & s)) { if (elapsed(t0) > timeout) break; }
+            uint32_t edge, t0;
+            if ((single >> i) & 1) {
+                // discharge the pad, then release it to the pull-up and time the rise
+                edge = 1;
+                clear_gpio_pins_n(~s);
+                set_output_pins(s);
+                spin(DISCHARGE);
+                t0 = aclk_counter();
+                set_input_pins(s);
             } else {
-                while (read_gpio_pins() & s) { if (elapsed(t0) > timeout) break; }
+                edge = ((challenge >> i) & 1) ^ 1; // toggle away from the static level
+                t0 = aclk_counter();
+                if (edge) set_gpio_pins(drive[i]); else clear_gpio_pins_n(~drive[i]);
             }
-            d = elapsed(t0);
+            // Unrolled: 8 bare pin samples (read/and/branch, ~10 fabric cycles
+            // each) between timeout checks, so the timestamp resolution is one
+            // sample rather than one sample + the timeout arithmetic.
+            if (edge) {
+                while (1) {
+                    POLL8(read_gpio_pins() & s);
+                    if (elapsed(t0) > timeout) break;
+                }
+            } else {
+                while (1) {
+                    POLL8(!(read_gpio_pins() & s));
+                    if (elapsed(t0) > timeout) break;
+                }
+            }
+        arrived:;
+            uint32_t d = elapsed(t0);
             if (d > timeout) d = DELAY_MAX;
             delays[i] = d;
             if (edge) edges |= (1u << i);

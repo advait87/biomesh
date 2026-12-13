@@ -49,7 +49,7 @@ NS_PER_CYC = 1e9 / FCLK_HZ
 class Line:
     drive_pin: int
     sense_pin: int
-    r_ohm: float = 10_000.0      # series resistor at the drive end
+    r_ohm: float = 10_000.0      # series resistor at the drive end (pull-up for single-pin lines)
     c_pf: float = 22.0           # loop capacitance (trace + pin)
     # attack state
     extra_pf: float = 0.0        # probe
@@ -58,6 +58,10 @@ class Line:
     bridge: int | None = None    # index of line this one is shorted to
     replay: list | None = None   # recorded sense waveform being played back
     attack: str = "ok"
+
+    @property
+    def single(self) -> bool:
+        return self.drive_pin == self.sense_pin
 
     def delay_cycles(self, rng: random.Random) -> int:
         c = (self.c_pf * self.c_scale + self.extra_pf) * 1e-12
@@ -104,7 +108,7 @@ class World:
     def far_end(self, i: int, drive_levels: dict[int, int]) -> int | None:
         """Steady-state logic level at line i's sense pin, None = replay-controlled."""
         ln = self.lines[i]
-        if ln.replay is not None:
+        if ln.replay is not None or ln.single:
             return None
         if ln.stuck is not None:
             return ln.stuck
@@ -126,6 +130,7 @@ class BioSim:
                 {"cmd": "load", "core": 0, "bin": str(bin_path)},
                 {"cmd": "io_config", "mode": "overwrite"},
                 *[{"cmd": "monitor", "signal": "gpio_out", "bit": ln.drive_pin} for ln in world.lines],
+                *[{"cmd": "monitor", "signal": "gpio_dir", "bit": ln.drive_pin} for ln in world.lines if ln.single],
                 {"cmd": "start", "cores": [0]},
                 {"cmd": "serve", "port": port, "mode": "driven", "wait_for_client": True},
             ],
@@ -151,6 +156,7 @@ class BioSim:
         self.f = self.sock.makefile("r")
         self.cycle = 0
         self.levels = {ln.drive_pin: 0 for ln in world.lines}
+        self.dirs = {ln.drive_pin: 0 for ln in world.lines}
         self.sense = {ln.sense_pin: 0 for ln in world.lines}
         self.pending: list[tuple[int, int, int]] = []    # (at_cycle, pin, val) already injected
         assert self.f.readline().startswith("# bio-sim ready")
@@ -181,6 +187,21 @@ class BioSim:
                 d = ln.delay_cycles(w.rng) if rel_to_this and ln.stuck is None else 0
                 self._schedule(at_cycle + d, ln.sense_pin, v)
 
+    def _resolve_single(self, at_cycle: int, pin: int):
+        """Single-pin line: driven low it reads 0 at once; released, the pull-up
+        recharges the pad (plus whatever is touching it) through r_ohm."""
+        for ln in self.world.lines:
+            if not ln.single or ln.drive_pin != pin:
+                continue
+            if ln.stuck is not None:
+                v, d = ln.stuck, 0
+            elif self.dirs[pin]:
+                v, d = self.levels[pin], 0
+            else:
+                v, d = 1, ln.delay_cycles(self.world.rng)
+            if v != self.sense[pin]:
+                self._schedule(at_cycle + d, pin, v)
+
     def run(self, n: int):
         self.send(f"run {n}")
         evts = []
@@ -189,15 +210,19 @@ class BioSim:
             if not line:
                 raise RuntimeError("bio-sim closed the connection")
             parts = line.split()
-            if parts[0] == "evt":        # evt <cycle> gpio_out <bit> <val>
-                evts.append((int(parts[1]), int(parts[3]), int(parts[4])))
+            if parts[0] == "evt":        # evt <cycle> gpio_out|gpio_dir <bit> <val>
+                evts.append((int(parts[1]), parts[2], int(parts[3]), int(parts[4])))
             elif parts[0] == "ran":
                 # APB transactions (fifo_write/drain) also tick the clock, so
                 # take the absolute cycle from the simulator, not our own count
                 self.cycle = int(parts[2]) if len(parts) > 2 else self.cycle + n
-                for cyc, bit, val in evts:
-                    self.levels[bit] = val
+                for cyc, sig, bit, val in evts:
+                    if sig == "gpio_dir":
+                        self.dirs[bit] = val
+                    else:
+                        self.levels[bit] = val
                     self._resolve(cyc, bit)
+                    self._resolve_single(cyc, bit)
                 return
 
     def replay_drive(self, pin: int, val: int):
@@ -249,9 +274,13 @@ class Detector:
         if not self.armed:
             for i in range(self.n):
                 self.samples[i][r.edges[i]].append(r.delays[i])
-            if all(len(s[0]) >= 3 and len(s[1]) >= 3 for s in self.samples) and \
+            # Two-pin lines see both edges; single-pin lines only ever rise. An
+            # edge with too few samples falls back to the line's overall median.
+            if all(len(s[0]) + len(s[1]) >= 3 for s in self.samples) and \
                     sum(len(s[0]) + len(s[1]) for s in self.samples) >= self.enroll_rounds * self.n:
-                self.baseline = [[sorted(s[e])[len(s[e]) // 2] for e in (0, 1)] for s in self.samples]
+                med = lambda v: sorted(v)[len(v) // 2]
+                self.baseline = [[med(s[e]) if len(s[e]) >= 3 else med(s[0] + s[1]) for e in (0, 1)]
+                                 for s in self.samples]
                 self.armed = True
             return []
         findings = []
@@ -289,17 +318,21 @@ def classify(findings: list[dict]) -> str:
 # ---------------------------------------------------------------- driver
 
 DEFAULT_PINS = [(0, 8), (1, 9), (2, 10), (3, 11)]
+# bare-board demo: two-pin loops plus one single-pin pad you can touch
+BARE_PINS = [(0, 8), (1, 9), (2, 10), (5, 5)]
 
 
 class MeshSim:
     def __init__(self, lines: int = 4, seed: int = 1, port: int = 5577, trace: str | None = None,
-                 settle_cycles: int = 1200, timeout_cycles: int = 4000):
+                 settle_cycles: int = 1200, timeout_cycles: int = 4000, pins=None):
         bin_path = ROOT / "bio" / "mesh" / "mesh.bin"
         if not bin_path.exists():
             sys.exit("build the BIO program first: tools/bio-build.sh bio/mesh")
         rng = random.Random(seed)
         # every physical loop is a little different: that's the fingerprint
-        world_lines = [Line(d, s, c_pf=rng.uniform(15, 35)) for d, s in DEFAULT_PINS[:lines]]
+        pins = pins or DEFAULT_PINS[:lines]
+        world_lines = [Line(d, s, c_pf=rng.uniform(15, 35)) if d != s else
+                       Line(d, s, r_ohm=47_000.0, c_pf=rng.uniform(6, 10)) for d, s in pins]
         self.world = World(world_lines, rng)
         self.sim = BioSim(bin_path, self.world, port, trace)
         self.trng = random.SystemRandom()
@@ -310,8 +343,9 @@ class MeshSim:
         self.det = Detector(n)
         self.recording: list[tuple[int, int]] = []     # (cycle offset, value) for replay attacks
         self.outstanding = 0
-        for _ in range(2):
-            self._challenge()
+        # Exactly one challenge in flight: its report is read back before the
+        # next one is issued, so every report is bound to a fresh challenge.
+        self._challenge()
 
     def _challenge(self):
         self.sim.fifo_write(0, self.trng.getrandbits(32))
@@ -369,9 +403,10 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--trace", default=None)
     ap.add_argument("--json", action="store_true", help="emit JSON lines (for the dashboard)")
+    ap.add_argument("--bare", action="store_true", help="bare-board layout: line 3 is a single touch pad")
     a = ap.parse_args()
 
-    ms = MeshSim(lines=a.lines, seed=a.seed, trace=a.trace)
+    ms = MeshSim(lines=a.lines, seed=a.seed, trace=a.trace, pins=BARE_PINS if a.bare else None)
     t0 = time.time()
     try:
         for k in range(a.rounds):
