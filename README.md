@@ -103,10 +103,11 @@ Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
 ## Why this chip
 
 - **The BIO is open RTL that lives on the pins.** Each core reads the pads
-  as a register (`x21`) and a free-running 700 MHz counter (`x31`), so a
-  three-instruction loop is a time-to-digital converter. On a closed
-  microcontroller you would be guessing at the input path; here you can read
-  it, and the timing the BIO reports in simulation is the RTL's timing.
+  as a register (`x21`), has a free-running 700 MHz counter (`x31`), and can
+  take its clock from a pin, so a pad's own edge can wake the core and be
+  timestamped. On a closed microcontroller you would be guessing at the input
+  path; here you can read it in the RTL, simulate it, and compare with silicon
+  (we did, and found pin reads ~2x slower on silicon than in bio-sim; below).
 - **Fresh challenges come from the on-chip TRNG**, and the secret lives in
   on-chip RRAM behind the keystore process, so there is no external flash or
   bus to probe.
@@ -132,8 +133,10 @@ Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
 ```
 
 Single-pin lines (`drive == sense`) are pads, guard traces or enclosure foil:
-the BIO discharges the pad, releases it, and times the internal pull-up
-recharging it. A bare Dabao needs no extra parts for these.
+the BIO discharges the pad, checks it really went low, releases it, and times
+the internal pull-up recharging it. The first pad is timed by hardware edge
+capture (the core's quantum is clocked from that pin); further pads are polled,
+which is coarse on silicon. A bare Dabao needs no extra parts for these.
 
 ## Repository
 
@@ -145,11 +148,14 @@ recharging it. A bare Dabao needs no extra parts for these.
 | `sim/attack_matrix.py` | reproducible attack / false-alarm matrix |
 | `sim/serve.py`, `web/index.html` | live dashboard: attack the simulated mesh from a browser |
 | `tools/bio-build.sh` | builds BIO C without `zig build` (works on new macOS SDKs) |
-| `tools/sync-xous.sh` | rebuilds the BIO program into the xous-core fork |
+| `tools/sync-xous.sh` | rebuilds the BIO program into a xous-core checkout |
+| `tools/flash.sh` | flashes the three `.uf2` onto a Dabao in boot1 and boots it |
+| `tools/dabao_bridge.py`, `tools/dabao_run.sh` | one persistent console session; send a command, print its output |
+| `docs/silicon/` | console logs from the runs on the Dabao |
 | `patches/bio-sim-driven-cosim.patch` | bio-sim improvements needed for co-simulation (below) |
 | `firmware/SHA256SUMS` | hashes of the mesh-enabled Dabao image |
 
-The Xous side is a two-commit patch series against xous-core
+The Xous side is a patch series against xous-core
 (`patches/xous-core/`, base recorded in `BASE`): a `bio-lib` driver
 (`libs/bio-lib/src/c/mesh/`, readable copy in `xous/bio-lib-mesh/`) and the
 `mesh` console command (`xous/dabao-console/mesh.rs`).
@@ -157,6 +163,8 @@ The Xous side is a two-commit patch series against xous-core
 ## Reproduce
 
 ### Simulation (no board needed)
+
+From a directory holding the `biomesh` clone (bio-sim goes next to it in `ext/`):
 
 ```sh
 git clone https://github.com/baochip/bio-sim ext/bio-sim
