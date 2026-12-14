@@ -154,8 +154,16 @@ impl Mesh {
 
         let mut bio_ss = Bio::new();
         let resource_grant = bio_ss.claim_resources(&Self::resource_spec())?;
-        // The core clock divider only sets the quantum; timing comes from x31.
-        let config = CoreConfig { clock_mode: ClockMode::FixedDivider(0, 0) };
+        // The first single-pin line (if any) clocks this core's quantum, so the
+        // BIO can halt on its rising edge and timestamp it exactly (captouch's
+        // trick). Other timing comes from the free-running x31 counter.
+        let qpin = lines.iter().find(|l| l.is_single()).map(|l| l.drive);
+        let config = CoreConfig {
+            clock_mode: match qpin {
+                Some(p) => ClockMode::ExternalPin(BioPin::new(p)),
+                None => ClockMode::FixedDivider(0, 0),
+            },
+        };
         bio_ss.init_core(resource_grant.cores[0], mesh_bio_code(), config)?;
 
         let mut io_config = IoConfig::default();
@@ -180,6 +188,7 @@ impl Mesh {
         cfg.extend(lines.iter().map(|l| 1u32 << l.sense));
         cfg.push(settle);
         cfg.push(timeout);
+        cfg.push(qpin.map(|p| 1u32 << p).unwrap_or(0));
         for w in cfg {
             let start = Instant::now();
             while tx.csr.rf(bio_bdma::SFR_FLEVEL_PCLK_REGFIFO_LEVEL2) >= 7 {

@@ -1,0 +1,94 @@
+From 55f20a51d9b68c4d338552e027b4d46c0056d103 Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Mon, 14 Dec 2026 12:47:01 +0530
+Subject: [PATCH 5/5] mesh: low-output scan summary / watch, to avoid stalling
+ the USB console
+---
+ Cargo.lock                                |  1 +
+ apps-dabao/dabao-console/src/cmds/mesh.rs | 44 ++++++++++++++++++++++-
+ 2 files changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index eec3589e2..2cba357d7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1970,6 +1970,7 @@ dependencies = [
+  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+  "xous-api-log",
+  "xous-api-names",
++ "xous-api-susres 0.9.69",
+  "xous-api-ticktimer",
+  "xous-usb-hid",
+ ]
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+index c310c8a70..2a78995e5 100644
+--- a/apps-dabao/dabao-console/src/cmds/mesh.rs
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -297,6 +297,12 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+             }
+             Some("scan") | Some("watch") => {
+                 let watch = tokens[0] == "watch";
++                // Keep console traffic low: bursts of log lines followed by typing
++                // have stalled the Dabao's USB console (echo stops mid-line).
++                // `scan N v` prints every round; plain `scan` prints a summary.
++                let verbose = tokens.get(2) == Some(&"v");
++                let mut hist: Vec<Vec<u32>> = vec![Vec::new(); self.lines.len()];
++                let mut mm_rounds = 0u32;
+                 let rounds: u32 =
+                     tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { u32::MAX } else { 50 });
+                 let mut mesh = match Mesh::new(&self.lines, self.settle, self.timeout) {
+@@ -350,7 +356,20 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                     } else {
+                         "enrolling".to_string()
+                     };
+-                    if !findings.is_empty() || k % 10 == 0 || !watch || (policy.armed() && !was_armed) {
++                    if !watch {
++                        for (i, d) in r.delays.iter().enumerate() {
++                            hist[i].push(*d);
++                        }
++                        if r.mismatch != 0 {
++                            mm_rounds += 1;
++                        }
++                    }
++                    let interesting = if watch {
++                        !findings.is_empty() || k % 50 == 0 || (policy.armed() && !was_armed)
++                    } else {
++                        verbose
++                    };
++                    if interesting {
+                         log::info!("{}", Self::fmt_round(k, &r, &state));
+                     }
+                     if policy.armed() && !was_armed {
+@@ -364,6 +383,29 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                     k += 1;
+                     env.ticktimer.sleep_ms(if watch { 20 } else { 5 }).ok();
+                 }
++                if !watch {
++                    for (i, h) in hist.iter_mut().enumerate() {
++                        if h.is_empty() {
++                            continue;
++                        }
++                        h.sort();
++                        let ns = |c: u32| c as f32 * 1e9 / FCLK_HZ as f32;
++                        writeln!(
++                            ret,
++                            "line {} {:?}: min {} med {} max {} cycles ({:.0}/{:.0}/{:.0} ns)",
++                            i,
++                            self.lines[i],
++                            h[0],
++                            h[h.len() / 2],
++                            h[h.len() - 1],
++                            ns(h[0]),
++                            ns(h[h.len() / 2]),
++                            ns(h[h.len() - 1])
++                        )
++                        .ok();
++                    }
++                    writeln!(ret, "static mismatches in {} rounds", mm_rounds).ok();
++                }
+                 write!(ret, "mesh done after {} rounds", k).ok();
+             }
+             _ => {
+-- 
+2.54.0 (Apple Git-157)
+

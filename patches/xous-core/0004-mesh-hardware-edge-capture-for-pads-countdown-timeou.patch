@@ -1,0 +1,1069 @@
+From 65800a43962ef14065683acc4bbabff1b41216a5 Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Mon, 14 Dec 2026 12:42:25 +0530
+Subject: [PATCH 4/5] mesh: hardware edge capture for pads, countdown timeout,
+ 24-cycle floor, mesh reboot
+---
+ apps-dabao/dabao-console/Cargo.toml       |   1 +
+ apps-dabao/dabao-console/src/cmds/mesh.rs |  36 +-
+ libs/bio-lib/src/c/mesh/main.c            |  36 +-
+ libs/bio-lib/src/c/mesh/mesh.rs           | 613 +++++++++++-----------
+ libs/bio-lib/src/c/mesh/mod.rs            |  13 +-
+ 5 files changed, 380 insertions(+), 319 deletions(-)
+
+diff --git a/apps-dabao/dabao-console/Cargo.toml b/apps-dabao/dabao-console/Cargo.toml
+index 592ceeaa5..47acac9e0 100644
+--- a/apps-dabao/dabao-console/Cargo.toml
++++ b/apps-dabao/dabao-console/Cargo.toml
+@@ -27,6 +27,7 @@ aes = { path = "../../services/aes", default-features = false, optional = true }
+ xous-usb-hid = { git = "https://github.com/betrusted-io/xous-usb-hid.git", branch = "main", optional = true }
+ 
+ bio-lib = { path = "../../libs/bio-lib" }
++susres = { package = "xous-api-susres", path = "../../api/xous-api-susres", features = ["bao1x"] }
+ arbitrary-int = "1.2"
+ 
+ # loadable BIO
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+index 486907fd6..c310c8a70 100644
+--- a/apps-dabao/dabao-console/src/cmds/mesh.rs
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -20,8 +20,10 @@ const LOG_MAGIC: u32 = 0x4D45_5348; // "MESH"
+ 
+ const DEFAULT_SETTLE: u32 = 1200; // ~1.7 us
+ const DEFAULT_TIMEOUT: u32 = 20_000; // ~29 us
+-/// bare board default: four single-pin pads you can touch (PB1..PB4 are BIO 1..4)
+-const DEFAULT_LINES: [MeshLine; 2] = [MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 2 }];
++/// bare-board default: the PB1 pad (BIO pin 1), timed by hardware edge capture.
++/// Add loops with `mesh lines 1 0:8 3:9` (the first single pin gets edge capture;
++/// further single pins are polled, which is coarse on silicon: ~21 cycles/sample).
++const DEFAULT_LINES: [MeshLine; 1] = [MeshLine { drive: 1, sense: 1 }];
+ 
+ struct Policy {
+     enroll: usize,
+@@ -135,9 +137,11 @@ impl MeshCmd {
+             lines: DEFAULT_LINES.to_vec(),
+             settle: DEFAULT_SETTLE,
+             timeout: DEFAULT_TIMEOUT,
+-            // same band as sim/attack_matrix.py: +-10 % or 16 cycles (23 ns), whichever is wider
++            // same band as sim/attack_matrix.py: +-10 % or 24 cycles (34 ns), whichever is
++            // wider. The floor must exceed one polling step, or an edge sitting on a
++            // sample boundary flips between adjacent samples and false-alarms.
+             rel_pct: 10,
+-            abs: 16,
++            abs: 24,
+             confirm: 2,
+             enroll: 32,
+             keystore: None,
+@@ -239,7 +243,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+ 
+     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
+         let mut ret = String::new();
+-        let helpstring = "mesh [lines <p|d:s>...] [tol <pct> <cycles>] [seal] [status] [watch [rounds]] [scan [rounds]] [forget]\n\
++        let helpstring = "mesh [lines <p|d:s>...] [tol <pct> <cycles>] [seal] [status] [watch [rounds]] [scan [rounds]] [forget] [reboot]\n\
+             pins are BIO numbers: 0-15 = PB0-15, 16-31 = PC0-15";
+         let tokens: Vec<&str> = args.split_whitespace().collect();
+         match tokens.first().copied() {
+@@ -274,6 +278,19 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+             Some("status") => {
+                 write!(ret, "{}", self.vault_status(env)).ok();
+             }
++            Some("reboot") => {
++                // SoC reboot; a Dabao comes back up in boot1 (UF2 drive + console),
++                // which saves a trip to the RESET button when reflashing.
++                match susres::Susres::new_without_hook(&env.xns) {
++                    Ok(s) => {
++                        log::info!("MESH rebooting SoC");
++                        s.reboot(true).ok();
++                    }
++                    Err(e) => {
++                        write!(ret, "couldn't reach susres: {:?}", e).ok();
++                    }
++                }
++            }
+             Some("forget") => {
+                 self.ks(env).write_app_key(LOG_SLOT, &[0u8; 32]).ok();
+                 write!(ret, "tamper log cleared").ok();
+@@ -308,7 +325,14 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                     let r = match mesh.round(challenge, std::time::Duration::from_millis(50)) {
+                         Ok(r) => r,
+                         Err(e) => {
+-                            log::info!("MESH error {:?}", e);
++                            // A pad timed by edge capture that never rises (shorted
++                            // low) stalls the BIO: no report is itself a tamper.
++                            log::info!("MESH no report from BIO: {:?}", e);
++                            if watch && policy.armed() {
++                                self.zeroize(env, 0xFF, Reason::NoEdge, k);
++                                log::info!("MESH TAMPER reason=NoReport");
++                                log::info!("MESH ZEROIZED {}", self.vault_status(env));
++                            }
+                             break;
+                         }
+                     };
+diff --git a/libs/bio-lib/src/c/mesh/main.c b/libs/bio-lib/src/c/mesh/main.c
+index 6b72963bc..a5ef405e2 100644
+--- a/libs/bio-lib/src/c/mesh/main.c
++++ b/libs/bio-lib/src/c/mesh/main.c
+@@ -31,7 +31,8 @@
+ // (FIFO0 is held by dabao-console's BIO loader; FIFO1 is free for other users.)
+ //
+ // Host -> BIO, FIFO2 (once at start):
+-//   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles
++//   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles,
++//   qpin_mask (single-pin line timed by quantum edge capture, 0 = none)
+ // Host -> BIO, FIFO2 (every round):
+ //   challenge (random word)
+ // BIO -> host, FIFO3 (every round):
+@@ -77,6 +78,9 @@ void main(void) {
+     }
+     uint32_t settle = pop_fifo2();
+     uint32_t timeout = pop_fifo2();
++    // Pad whose rising edge clocks this core's quantum (host sets the core to
++    // ExternalPin mode on it): timed by hardware edge capture, 0 = none.
++    uint32_t qpin = pop_fifo2();
+ 
+     set_gpio_mask(diff_drive | all_sense);
+     set_input_pins(all_sense);
+@@ -118,6 +122,18 @@ void main(void) {
+                 // static check for pads: driven low, it must read low. If not,
+                 // the pad is shorted high (or the drive path is broken).
+                 if (read_gpio_pins() & s) mismatch |= (1u << i);
++                if (s == qpin) {
++                    // Hardware edge capture, as dabao's captouch does: release the
++                    // pad and halt until its rising edge clocks the quantum, then
++                    // read the 700 MHz counter. No polling, so no sampling step.
++                    // (A pad shorted low never wakes us: the host's round
++                    // timeout catches that and fails secure.)
++                    t0 = aclk_counter();
++                    set_input_pins(s);
++                    wait_quantum();
++                    d = elapsed(t0);
++                    goto store;
++                }
+                 t0 = aclk_counter();
+                 set_input_pins(s);
+                 // A bare pad recharges in tens of cycles, under one poll step.
+@@ -149,16 +165,18 @@ void main(void) {
+             // Unrolled: 8 bare pin samples (read/and/branch, ~10 fabric cycles
+             // each) between timeout checks, so the timestamp resolution is one
+             // sample rather than one sample + the timeout arithmetic.
++            // The timeout is a countdown, not a timer read: computing
++            // elapsed() between sample groups left a ~33-cycle blind window, and
++            // an edge landing in it read one window late (bimodal timing that
++            // crossed the detector band). A decrement + branch is ~7 cycles.
++            // Each group of 8 samples takes >= 64 cycles, so the budget is a
++            // conservative over-estimate of the timeout; the exact delay is still
++            // measured with x31 below.
++            uint32_t budget = (timeout >> 6) + 1;
+             if (edge) {
+-                while (1) {
+-                    POLL8(read_gpio_pins() & s);
+-                    if (elapsed(t0) > timeout) break;
+-                }
++                do { POLL8(read_gpio_pins() & s); } while (--budget);
+             } else {
+-                while (1) {
+-                    POLL8(!(read_gpio_pins() & s));
+-                    if (elapsed(t0) > timeout) break;
+-                }
++                do { POLL8(!(read_gpio_pins() & s)); } while (--budget);
+             }
+         arrived:
+             d = elapsed(t0);
+diff --git a/libs/bio-lib/src/c/mesh/mesh.rs b/libs/bio-lib/src/c/mesh/mesh.rs
+index 1ca75a4df..ca46c40ce 100644
+--- a/libs/bio-lib/src/c/mesh/mesh.rs
++++ b/libs/bio-lib/src/c/mesh/mesh.rs
+@@ -1,4 +1,4 @@
+-// AUTOGENERATED CODE on 2026-12-14T00:28:37.368482 - do not edit directly!
++// AUTOGENERATED CODE on 2026-12-14T12:40:45.636727 - do not edit directly!
+ 
+ use bao1x_api::bio_code_aligned;
+ 
+@@ -18,13 +18,13 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     "mv	a1, x18",
+     // --- inline asm end ---
+     "li	a0, 8",
+-    "mv	t2, a1",
++    "mv	t1, a1",
+     "bltu	a1, a0, 22f",
+-    "li	t2, 8",
++    "li	t1, 8",
+     "22:", // .LBB1_2
+-    "sw	a1, 20(sp)", // 4-byte Folded Spill
++    "sw	a1, 12(sp)", // 4-byte Folded Spill
+     "beqz	a1, 27f",
+-    "slli	a1, t2, 2",
++    "slli	a1, t1, 2",
+     "li	a0, 3",
+     "slli	a0, a0, 10",
+     "add	a1, a1, a0",
+@@ -37,7 +37,7 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     "bne	a0, a1, 23b",
+     "li	a0, 0",
+     "li	a3, 0",
+-    "li	t1, 0",
++    "li	t2, 0",
+     "li	a4, 0",
+     "li	a5, 3",
+     "lui	a1, 1",
+@@ -55,7 +55,7 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     "bne	a1, s0, 25f",
+     // in Loop: Header=BB1_6 Depth=1
+     "sll	a1, t0, a4",
+-    "or	t1, t1, a1",
++    "or	t2, t2, a1",
+     "j	26f",
+     "25:", // .LBB1_8: in Loop: Header=BB1_6 Depth=1
+     "lw	a1, 0(a5)",
+@@ -65,82 +65,85 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     "addi	a4, a4, 1",
+     "addi	a5, a5, 4",
+     "addi	s1, s1, 4",
+-    "bne	t2, a4, 24b",
++    "bne	t1, a4, 24b",
+     "j	28f",
+     "27:", // .LBB1_10
+-    "li	t1, 0",
++    "li	t2, 0",
+     "li	a3, 0",
+     "li	a0, 0",
+     "28:", // .LBB1_11
+-    "sw	zero, 32(sp)", // 4-byte Folded Spill
+-    "lui	s1, 262144",
++    "sw	zero, 24(sp)", // 4-byte Folded Spill
++    "lui	s0, 262144",
++    // --- inline asm begin ---
++    "mv	a1, x18",
++    // --- inline asm end ---
++    "sw	a1, 20(sp)", // 4-byte Folded Spill
+     // --- inline asm begin ---
+     "mv	a5, x18",
+     // --- inline asm end ---
+     // --- inline asm begin ---
+-    "mv	a1, x18",
++    "mv	ra, x18",
+     // --- inline asm end ---
+-    "sw	a1, 68(sp)", // 4-byte Folded Spill
+     "or	a1, a0, a3",
+-    "not	a2, a0",
+-    "li	t0, 25",
++    "not	s1, a0",
++    "li	a2, 25",
+     "lui	a4, 1",
+     // --- inline asm begin ---
+     "mv	x26, a1",
+     // --- inline asm end ---
+-    "li	s0, 1",
+-    "addi	s1, s1, -1",
+-    "slli	t0, t0, 7",
+-    "sw	t0, 16(sp)", // 4-byte Folded Spill
+-    "addi	a1, a4, -960",
+-    "sw	a1, 12(sp)", // 4-byte Folded Spill
++    "lui	a1, 32768",
++    "addi	s0, s0, -1",
+     // --- inline asm begin ---
+     "mv	x25, a3",
+     // --- inline asm end ---
++    "sw	a5, 72(sp)", // 4-byte Folded Spill
++    "srli	a5, a5, 6",
++    "sw	a5, 68(sp)", // 4-byte Folded Spill
++    "slli	a2, a2, 7",
++    "sw	a2, 8(sp)", // 4-byte Folded Spill
++    "addi	a2, a4, -960",
++    "sw	a2, 4(sp)", // 4-byte Folded Spill
++    "addi	a1, a1, -1",
++    "sw	a1, 28(sp)", // 4-byte Folded Spill
+     // --- inline asm begin ---
+     "mv	x24, a0",
+     // --- inline asm end ---
+-    "sw	a2, 24(sp)", // 4-byte Folded Spill
++    "sw	s1, 16(sp)", // 4-byte Folded Spill
+     // --- inline asm begin ---
+-    "mv	x23, a2",
++    "mv	x23, s1",
+     // --- inline asm end ---
+-    "lui	a0, 32768",
+-    "addi	a0, a0, -1",
+-    "sw	a0, 36(sp)", // 4-byte Folded Spill
+     "li	a0, 3",
+     "slli	a0, a0, 10",
+-    "sw	a0, 8(sp)", // 4-byte Folded Spill
+-    // ERRATA BUG2 patch: lw	ra, 20(sp) (offset=20,bits[4:0]=20)  // 4-byte Folded Reload
+-    "addi sp, sp, -4",
+-    "lw ra, 24(sp)",
+-    "addi sp, sp, 4",
+-    "sw	a5, 28(sp)", // 4-byte Folded Spill
+-    "sw	t1, 48(sp)", // 4-byte Folded Spill
+-    "sw	t2, 44(sp)", // 4-byte Folded Spill
++    "sw	a0, 0(sp)", // 4-byte Folded Spill
++    "li	t0, 1",
++    "lw	s1, 12(sp)", // 4-byte Folded Reload
++    "sw	ra, 40(sp)", // 4-byte Folded Spill
++    "sw	t2, 36(sp)", // 4-byte Folded Spill
++    "sw	t1, 32(sp)", // 4-byte Folded Spill
+     "29:", // .LBB1_12: =>This Loop Header: Depth=1
+     // Child Loop BB1_14 Depth 2
+     // Child Loop BB1_19 Depth 2
+     // Child Loop BB1_22 Depth 2
+     // Child Loop BB1_26 Depth 2
+     // Child Loop BB1_28 Depth 3
+-    // Child Loop BB1_34 Depth 3
+-    // Child Loop BB1_50 Depth 3
+-    // Child Loop BB1_76 Depth 2
++    // Child Loop BB1_33 Depth 3
++    // Child Loop BB1_51 Depth 3
++    // Child Loop BB1_79 Depth 2
+     // --- inline asm begin ---
+-    "mv	t0, x18",
++    "mv	a5, x18",
+     // --- inline asm end ---
+     "li	a0, 0",
+-    "beqz	ra, 32f",
++    "beqz	s1, 32f",
+     // in Loop: Header=BB1_12 Depth=1
+     "li	a3, 0",
+-    "lw	a4, 8(sp)", // 4-byte Folded Reload
++    "lw	a4, 0(sp)", // 4-byte Folded Reload
+     "30:", // .LBB1_14: Parent Loop BB1_12 Depth=1
+     // =>  This Inner Loop Header: Depth=2
+-    "sll	a1, s0, a3",
+-    "and	a2, a1, t1",
++    "sll	a1, t0, a3",
++    "and	a2, a1, t2",
+     "bnez	a2, 31f",
+     // in Loop: Header=BB1_14 Depth=2
+-    "and	a1, a1, t0",
++    "and	a1, a1, a5",
+     "beqz	a1, 31f",
+     // in Loop: Header=BB1_14 Depth=2
+     "lw	a1, 0(a4)",
+@@ -148,12 +151,12 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     "31:", // .LBB1_17: in Loop: Header=BB1_14 Depth=2
+     "addi	a3, a3, 1",
+     "addi	a4, a4, 4",
+-    "bne	t2, a3, 30b",
++    "bne	t1, a3, 30b",
+     "32:", // .LBB1_18: in Loop: Header=BB1_12 Depth=1
+     // --- inline asm begin ---
+     "mv	x22, a0",
+     // --- inline asm end ---
+-    "lw	a1, 24(sp)", // 4-byte Folded Reload
++    "lw	a1, 16(sp)", // 4-byte Folded Reload
+     "or	a0, a0, a1",
+     // --- inline asm begin ---
+     "mv	x23, a0",
+@@ -161,32 +164,41 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     // --- inline asm begin ---
+     "mv	a0, x31",
+     // --- inline asm end ---
++    // ERRATA BUG2 patch: lw	a2, 20(sp) (offset=20,bits[4:0]=20)  // 4-byte Folded Reload
++    "addi sp, sp, -4",
++    "lw a2, 24(sp)",
++    "addi sp, sp, 4",
+     "33:", // .LBB1_19: Parent Loop BB1_12 Depth=1
+     // =>  This Inner Loop Header: Depth=2
+     // --- inline asm begin ---
+     "mv	a1, x31",
+     // --- inline asm end ---
+     "sub	a1, a1, a0",
+-    "and	a1, a1, s1",
+-    "bltu	a1, a5, 33b",
++    "and	a1, a1, s0",
++    "bltu	a1, a2, 33b",
+     // in Loop: Header=BB1_12 Depth=1
+     // --- inline asm begin ---
+     "mv	a0, x21",
+     // --- inline asm end ---
+-    "beqz	ra, 56f",
++    "beqz	s1, 58f",
+     // in Loop: Header=BB1_12 Depth=1
+     "sw	zero, 96(sp)", // 4-byte Folded Spill
+     "li	a3, 0",
+-    "lw	a4, 12(sp)", // 4-byte Folded Reload
+-    "lw	ra, 68(sp)", // 4-byte Folded Reload
++    "lw	a4, 4(sp)", // 4-byte Folded Reload
++    "li	t0, 1",
++    "sw	a5, 84(sp)", // 4-byte Folded Spill
+     "34:", // .LBB1_22: Parent Loop BB1_12 Depth=1
+     // =>  This Inner Loop Header: Depth=2
+-    "sll	a1, s0, a3",
+-    "and	a2, a1, t1",
++    "sll	a1, t0, a3",
++    "and	a2, a1, t2",
+     "bnez	a2, 35f",
+     // in Loop: Header=BB1_22 Depth=2
+     "lw	a2, 0(a4)",
+-    "srl	a5, t0, a3",
++    // ERRATA BUG2 patch: lw	a5, 84(sp) (offset=84,bits[4:0]=20)  // 4-byte Folded Reload
++    "addi sp, sp, -4",
++    "lw a5, 88(sp)",
++    "addi sp, sp, 4",
++    "srl	a5, a5, a3",
+     "and	a2, a2, a0",
+     "seqz	a2, a2",
+     "xor	a2, a2, a5",
+@@ -199,332 +211,332 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     "35:", // .LBB1_24: in Loop: Header=BB1_22 Depth=2
+     "addi	a3, a3, 1",
+     "addi	a4, a4, 4",
+-    "bne	t2, a3, 34b",
++    "bne	t1, a3, 34b",
+     // in Loop: Header=BB1_12 Depth=1
+-    "sw	t0, 40(sp)", // 4-byte Folded Spill
++    "li	a5, 0",
+     "li	a3, 0",
+-    "li	t0, 0",
+     "36:", // .LBB1_26: Parent Loop BB1_12 Depth=1
+     // =>  This Loop Header: Depth=2
+     // Child Loop BB1_28 Depth 3
+-    // Child Loop BB1_34 Depth 3
+-    // Child Loop BB1_50 Depth 3
+-    "slli	a0, a3, 2",
++    // Child Loop BB1_33 Depth 3
++    // Child Loop BB1_51 Depth 3
++    "slli	a0, a5, 2",
+     "addi	a2, a0, 2047",
+     "lw	a4, 1089(a2)",
+-    "li	a0, 1",
+-    "sll	s0, a0, a3",
+-    "and	a0, s0, t1",
+-    "beqz	a0, 38f",
+-    // in Loop: Header=BB1_26 Depth=2
+-    "sw	t0, 88(sp)", // 4-byte Folded Spill
+-    "sw	s0, 80(sp)", // 4-byte Folded Spill
++    "sll	a0, t0, a5",
++    "and	a1, a0, t2",
+     "sw	a2, 92(sp)", // 4-byte Folded Spill
+-    "not	a0, a4",
++    "beqz	a1, 38f",
++    // in Loop: Header=BB1_26 Depth=2
++    "not	a1, a4",
+     // --- inline asm begin ---
+-    "mv	x23, a0",
++    "mv	x23, a1",
+     // --- inline asm end ---
+     // --- inline asm begin ---
+     "mv	x24, a4",
+     // --- inline asm end ---
+     // --- inline asm begin ---
+-    "mv	a0, x31",
++    "mv	a1, x31",
+     // --- inline asm end ---
+     "37:", // .LBB1_28: Parent Loop BB1_12 Depth=1
+     // Parent Loop BB1_26 Depth=2
+     // =>    This Inner Loop Header: Depth=3
+     // --- inline asm begin ---
+-    "mv	a1, x31",
++    "mv	a2, x31",
+     // --- inline asm end ---
+-    "sub	a1, a1, a0",
+-    "addi	a2, s1, -255",
+-    "and	a1, a1, a2",
+-    "beqz	a1, 37b",
++    "sub	a2, a2, a1",
++    "addi	s1, s0, -255",
++    "and	a2, a2, s1",
++    "beqz	a2, 37b",
+     // in Loop: Header=BB1_26 Depth=2
+     // --- inline asm begin ---
+     "mv	a1, x21",
+     // --- inline asm end ---
++    "and	a1, a1, a4",
++    "seqz	a1, a1",
++    "addi	a1, a1, -1",
++    "and	a1, a1, a0",
++    "lw	a2, 96(sp)", // 4-byte Folded Reload
++    "or	a2, a2, a1",
++    "sw	a2, 96(sp)", // 4-byte Folded Spill
+     // --- inline asm begin ---
+-    "mv	a0, x31",
++    "mv	a2, x31",
+     // --- inline asm end ---
+-    "sw	a0, 84(sp)", // 4-byte Folded Spill
++    "bne	a4, ra, 40f",
++    // in Loop: Header=BB1_26 Depth=2
+     // --- inline asm begin ---
+-    "mv	x25, a4",
++    "mv	x25, ra",
+     // --- inline asm end ---
+-    "and	a1, a1, a4",
+     // --- inline asm begin ---
+-    "mv	a2, x21",
+-    "mv	t2, x21",
+-    "mv	t1, x21",
+-    "mv	a5, x21",
+-    "mv	t0, x21",
+-    "mv	ra, x21",
+-    "mv	s0, x21",
+-    "mv	a0, x21",
++    "li	x20, 0",
+     // --- inline asm end ---
+-    "sw	t2, 76(sp)", // 4-byte Folded Spill
+-    "sw	t1, 72(sp)", // 4-byte Folded Spill
+-    "sw	a5, 64(sp)", // 4-byte Folded Spill
+-    "sw	t0, 60(sp)", // 4-byte Folded Spill
+-    "sw	ra, 56(sp)", // 4-byte Folded Spill
+-    "sw	s0, 52(sp)", // 4-byte Folded Spill
+-    "seqz	a1, a1",
+-    "addi	a1, a1, -1",
+-    "lw	s0, 80(sp)", // 4-byte Folded Reload
+-    "and	a1, a1, s0",
+-    "lw	t2, 96(sp)", // 4-byte Folded Reload
+-    "or	t2, a1, t2",
+-    "sw	t2, 96(sp)", // 4-byte Folded Spill
+-    "and	a1, a0, a4",
+     // --- inline asm begin ---
+-    "mv	a0, x31",
++    "mv	a1, x31",
+     // --- inline asm end ---
+-    "beqz	a1, 42f",
+-    // in Loop: Header=BB1_26 Depth=2
+-    "and	a2, a2, a4",
+-    "beqz	a2, 43f",
+-    // in Loop: Header=BB1_26 Depth=2
+-    "li	a2, 1",
+-    "lw	t2, 44(sp)", // 4-byte Folded Reload
+-    "lw	a5, 48(sp)", // 4-byte Folded Reload
+-    "lw	ra, 68(sp)", // 4-byte Folded Reload
+-    // ERRATA BUG2 patch: lw	t1, 84(sp) (offset=84,bits[4:0]=20)  // 4-byte Folded Reload
+-    "addi sp, sp, -4",
+-    "lw t1, 88(sp)",
+-    "addi sp, sp, 4",
+-    "lw	t0, 88(sp)", // 4-byte Folded Reload
+-    "j	48f",
+-    "38:", // .LBB1_32: in Loop: Header=BB1_26 Depth=2
++    "sub	a2, a1, a2",
++    "and	a2, a2, s0",
++    "j	51f",
++    "38:", // .LBB1_31: in Loop: Header=BB1_26 Depth=2
+     // --- inline asm begin ---
+-    "mv	a5, x31",
++    "mv	a1, x31",
+     // --- inline asm end ---
++    "sw	a1, 88(sp)", // 4-byte Folded Spill
+     "lw	a1, 1025(a2)",
+-    "lw	a0, 40(sp)", // 4-byte Folded Reload
+-    "and	a0, a0, s0",
+-    "beqz	a0, 44f",
++    // ERRATA BUG2 patch: lw	a2, 84(sp) (offset=84,bits[4:0]=20)  // 4-byte Folded Reload
++    "addi sp, sp, -4",
++    "lw a2, 88(sp)",
++    "addi sp, sp, 4",
++    "and	a2, a2, a0",
++    "beqz	a2, 43f",
+     // in Loop: Header=BB1_26 Depth=2
+     "not	a0, a1",
+     // --- inline asm begin ---
+     "mv	x23, a0",
+     // --- inline asm end ---
+-    "39:", // .LBB1_34: Parent Loop BB1_12 Depth=1
++    "lw	a1, 68(sp)", // 4-byte Folded Reload
++    "39:", // .LBB1_33: Parent Loop BB1_12 Depth=1
+     // Parent Loop BB1_26 Depth=2
+     // =>    This Inner Loop Header: Depth=3
+     // --- inline asm begin ---
+     "mv	a0, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a2, a0, a4",
++    "beqz	a2, 41f",
++    // in Loop: Header=BB1_33 Depth=3
++    "mv	a0, a1",
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "beqz	a0, 40f",
+-    // in Loop: Header=BB1_34 Depth=3
++    "and	a1, a1, a4",
++    "beqz	a1, 41f",
++    // in Loop: Header=BB1_33 Depth=3
++    "addi	a1, a0, -1",
++    "bnez	a0, 39b",
++    "j	42f",
++    "40:", // .LBB1_42: in Loop: Header=BB1_26 Depth=2
++    "sw	a0, 80(sp)", // 4-byte Folded Spill
++    "sw	a2, 88(sp)", // 4-byte Folded Spill
+     // --- inline asm begin ---
+-    "mv	a0, x31",
++    "mv	x25, a4",
+     // --- inline asm end ---
+-    "sub	a0, a0, a5",
+-    "and	a0, a0, s1",
+-    "bgeu	ra, a0, 39b",
+-    "40:", // .LBB1_43: in Loop: Header=BB1_26 Depth=2
+-    "li	s0, 0",
+-    "41:", // .LBB1_44: in Loop: Header=BB1_26 Depth=2
+     // --- inline asm begin ---
+-    "mv	a0, x31",
++    "mv	t1, x21",
++    "mv	a0, x21",
++    "mv	t2, x21",
++    "mv	ra, x21",
++    "mv	t0, x21",
++    "mv	a1, x21",
++    "mv	a2, x21",
++    "mv	s1, x21",
+     // --- inline asm end ---
+-    "sub	a0, a0, a5",
+-    "and	a0, a0, s1",
+-    "bgeu	ra, a0, 49f",
++    "sw	a0, 64(sp)", // 4-byte Folded Spill
++    "sw	t2, 60(sp)", // 4-byte Folded Spill
++    "sw	ra, 56(sp)", // 4-byte Folded Spill
++    "sw	t0, 52(sp)", // 4-byte Folded Spill
++    "sw	a1, 48(sp)", // 4-byte Folded Spill
++    "sw	a2, 44(sp)", // 4-byte Folded Spill
++    "and	s1, s1, a4",
++    // --- inline asm begin ---
++    "mv	a2, x31",
++    // --- inline asm end ---
++    "sw	a2, 76(sp)", // 4-byte Folded Spill
++    "beqz	s1, 44f",
+     // in Loop: Header=BB1_26 Depth=2
+-    "lw	a0, 36(sp)", // 4-byte Folded Reload
+-    "j	49f",
++    "and	s1, t1, a4",
++    "lw	a0, 80(sp)", // 4-byte Folded Reload
++    "beqz	s1, 47f",
++    // in Loop: Header=BB1_26 Depth=2
++    "li	a2, 1",
++    "lw	t1, 32(sp)", // 4-byte Folded Reload
++    "j	48f",
++    "41:", // .LBB1_45: in Loop: Header=BB1_26 Depth=2
++    "li	a0, 0",
+     "42:", // .LBB1_46: in Loop: Header=BB1_26 Depth=2
+-    "lw	t2, 44(sp)", // 4-byte Folded Reload
+-    "lw	t1, 48(sp)", // 4-byte Folded Reload
+-    "lw	ra, 68(sp)", // 4-byte Folded Reload
+-    "lw	a2, 92(sp)", // 4-byte Folded Reload
+-    // ERRATA BUG2 patch: lw	a5, 84(sp) (offset=84,bits[4:0]=20)  // 4-byte Folded Reload
+-    "addi sp, sp, -4",
+-    "lw a5, 88(sp)",
+-    "addi sp, sp, 4",
+-    "lw	t0, 88(sp)", // 4-byte Folded Reload
+-    "j	45f",
+-    "43:", // .LBB1_47: in Loop: Header=BB1_26 Depth=2
+-    "lw	a5, 76(sp)", // 4-byte Folded Reload
+-    "and	a5, a5, a4",
+-    "lw	t0, 88(sp)", // 4-byte Folded Reload
+-    "beqz	a5, 46f",
++    // --- inline asm begin ---
++    "mv	a1, x31",
++    // --- inline asm end ---
++    "lw	a2, 88(sp)", // 4-byte Folded Reload
++    "sub	a2, a1, a2",
++    "and	a2, a2, s0",
++    "lw	a1, 72(sp)", // 4-byte Folded Reload
++    "bgeu	a1, a2, 51f",
+     // in Loop: Header=BB1_26 Depth=2
+-    "li	a2, 2",
+-    "j	47f",
+-    "44:", // .LBB1_49: in Loop: Header=BB1_26 Depth=2
++    "lw	a2, 28(sp)", // 4-byte Folded Reload
++    "j	51f",
++    "43:", // .LBB1_48: in Loop: Header=BB1_26 Depth=2
+     // --- inline asm begin ---
+     "mv	x22, a1",
+     // --- inline asm end ---
+-    "45:", // .LBB1_50: Parent Loop BB1_12 Depth=1
++    "j	45f",
++    "44:", // .LBB1_49: in Loop: Header=BB1_26 Depth=2
++    "lw	t1, 32(sp)", // 4-byte Folded Reload
++    "lw	t2, 36(sp)", // 4-byte Folded Reload
++    "lw	ra, 40(sp)", // 4-byte Folded Reload
++    "li	t0, 1",
++    "lw	a0, 80(sp)", // 4-byte Folded Reload
++    "45:", // .LBB1_50: in Loop: Header=BB1_26 Depth=2
++    "lw	a1, 68(sp)", // 4-byte Folded Reload
++    "46:", // .LBB1_51: Parent Loop BB1_12 Depth=1
+     // Parent Loop BB1_26 Depth=2
+     // =>    This Inner Loop Header: Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
+-    // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
+-    // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a2, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	s1, a2, a4",
++    "bnez	s1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
++    "mv	a2, a1",
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	a1, a1, a4",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	a1, a1, a4",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	a1, a1, a4",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	a1, a1, a4",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	a1, a1, a4",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x21",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "and	a0, a0, a4",
+-    "bnez	a0, 41b",
+-    // in Loop: Header=BB1_50 Depth=3
++    "and	a1, a1, a4",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
+     // --- inline asm begin ---
+-    "mv	a0, x31",
++    "mv	a1, x21",
+     // --- inline asm end ---
+-    "sub	a0, a0, a5",
+-    "and	a0, a0, s1",
+-    "bgeu	ra, a0, 45b",
+-    "j	41b",
+-    "46:", // .LBB1_59: in Loop: Header=BB1_26 Depth=2
+-    "lw	a1, 72(sp)", // 4-byte Folded Reload
+     "and	a1, a1, a4",
+-    "beqz	a1, 50f",
++    "bnez	a1, 42b",
++    // in Loop: Header=BB1_51 Depth=3
++    "addi	a1, a2, -1",
++    "bnez	a2, 46b",
++    "j	42b",
++    "47:", // .LBB1_60: in Loop: Header=BB1_26 Depth=2
++    "lw	s1, 64(sp)", // 4-byte Folded Reload
++    "and	s1, s1, a4",
++    "lw	t1, 32(sp)", // 4-byte Folded Reload
++    "beqz	s1, 52f",
+     // in Loop: Header=BB1_26 Depth=2
+-    "li	a2, 3",
+-    "47:", // .LBB1_61: in Loop: Header=BB1_26 Depth=2
+-    "lw	t2, 44(sp)", // 4-byte Folded Reload
+-    "lw	a5, 48(sp)", // 4-byte Folded Reload
+-    "lw	ra, 68(sp)", // 4-byte Folded Reload
+-    // ERRATA BUG2 patch: lw	t1, 84(sp) (offset=84,bits[4:0]=20)  // 4-byte Folded Reload
+-    "addi sp, sp, -4",
+-    "lw t1, 88(sp)",
+-    "addi sp, sp, 4",
++    "li	a2, 2",
+     "48:", // .LBB1_62: in Loop: Header=BB1_26 Depth=2
+-    "sub	a0, a0, t1",
+-    "and	a0, a0, s1",
+-    "mul	a0, a2, a0",
+-    "srli	a0, a0, 3",
+-    "lw	a2, 92(sp)", // 4-byte Folded Reload
+-    "mv	t1, a5",
++    "lw	t2, 36(sp)", // 4-byte Folded Reload
++    "lw	ra, 40(sp)", // 4-byte Folded Reload
++    "li	t0, 1",
+     "49:", // .LBB1_63: in Loop: Header=BB1_26 Depth=2
+-    "sw	a0, 1153(a2)",
+-    "addi	a3, a3, 1",
+-    "or	t0, s0, t0",
+-    "bne	a3, t2, 36b",
+-    "j	55f",
++    "lw	a1, 88(sp)", // 4-byte Folded Reload
+     "50:", // .LBB1_64: in Loop: Header=BB1_26 Depth=2
+-    "lw	a1, 64(sp)", // 4-byte Folded Reload
+-    "and	a1, a1, a4",
+-    "lw	ra, 68(sp)", // 4-byte Folded Reload
+-    // ERRATA BUG2 patch: lw	t1, 84(sp) (offset=84,bits[4:0]=20)  // 4-byte Folded Reload
+-    "addi sp, sp, -4",
+-    "lw t1, 88(sp)",
+-    "addi sp, sp, 4",
+-    "beqz	a1, 51f",
+-    // in Loop: Header=BB1_26 Depth=2
+-    "li	a2, 4",
+-    "lw	t2, 44(sp)", // 4-byte Folded Reload
+-    "j	52f",
+-    "51:", // .LBB1_66: in Loop: Header=BB1_26 Depth=2
+-    "lw	a1, 60(sp)", // 4-byte Folded Reload
+-    "and	a1, a1, a4",
+-    "lw	t2, 44(sp)", // 4-byte Folded Reload
+-    "beqz	a1, 53f",
++    "lw	a4, 76(sp)", // 4-byte Folded Reload
++    "sub	a1, a4, a1",
++    "and	a1, a1, s0",
++    "mul	a2, a2, a1",
++    "srli	a2, a2, 3",
++    "51:", // .LBB1_65: in Loop: Header=BB1_26 Depth=2
++    "lw	a1, 92(sp)", // 4-byte Folded Reload
++    "sw	a2, 1153(a1)",
++    "addi	a5, a5, 1",
++    "or	a3, a3, a0",
++    "beq	a5, t1, 57f",
++    "j	36b",
++    "52:", // .LBB1_66: in Loop: Header=BB1_26 Depth=2
++    "lw	a2, 60(sp)", // 4-byte Folded Reload
++    "and	a2, a2, a4",
++    "lw	t2, 36(sp)", // 4-byte Folded Reload
++    "lw	ra, 40(sp)", // 4-byte Folded Reload
++    "lw	a1, 88(sp)", // 4-byte Folded Reload
++    "beqz	a2, 53f",
+     // in Loop: Header=BB1_26 Depth=2
+-    "li	a2, 5",
+-    "52:", // .LBB1_68: in Loop: Header=BB1_26 Depth=2
+-    "lw	a5, 48(sp)", // 4-byte Folded Reload
+-    "j	48b",
+-    "53:", // .LBB1_69: in Loop: Header=BB1_26 Depth=2
++    "li	a2, 3",
++    "li	t0, 1",
++    "j	50b",
++    "53:", // .LBB1_68: in Loop: Header=BB1_26 Depth=2
+     "lw	a1, 56(sp)", // 4-byte Folded Reload
+     "and	a1, a1, a4",
+-    "lw	a5, 48(sp)", // 4-byte Folded Reload
++    "li	t0, 1",
+     "beqz	a1, 54f",
+     // in Loop: Header=BB1_26 Depth=2
+-    "li	a2, 6",
+-    "j	48b",
+-    "54:", // .LBB1_71: in Loop: Header=BB1_26 Depth=2
++    "li	a2, 4",
++    "j	49b",
++    "54:", // .LBB1_70: in Loop: Header=BB1_26 Depth=2
+     // ERRATA BUG2 patch: lw	a1, 52(sp) (offset=52,bits[4:0]=20)  // 4-byte Folded Reload
+     "addi sp, sp, -4",
+     "lw a1, 56(sp)",
+     "addi sp, sp, 4",
+     "and	a1, a1, a4",
++    "beqz	a1, 55f",
++    // in Loop: Header=BB1_26 Depth=2
++    "li	a2, 5",
++    "j	49b",
++    "55:", // .LBB1_72: in Loop: Header=BB1_26 Depth=2
++    "lw	a1, 48(sp)", // 4-byte Folded Reload
++    "and	a1, a1, a4",
++    "beqz	a1, 56f",
++    // in Loop: Header=BB1_26 Depth=2
++    "li	a2, 6",
++    "j	49b",
++    "56:", // .LBB1_74: in Loop: Header=BB1_26 Depth=2
++    "lw	a1, 44(sp)", // 4-byte Folded Reload
++    "and	a1, a1, a4",
+     "seqz	a2, a1",
+     "addi	a2, a2, 7",
+-    "j	48b",
+-    "55:", // .LBB1_72: in Loop: Header=BB1_12 Depth=1
++    "j	49b",
++    "57:", // .LBB1_75: in Loop: Header=BB1_12 Depth=1
++    "li	t0, 1",
+     "lw	a0, 96(sp)", // 4-byte Folded Reload
+     // ERRATA BUG2 patch: slli	a0, a0, 20 (shamt=20)
+     "slli a0, a0, 19",
+@@ -532,17 +544,15 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     // ERRATA BUG2 patch: srli	a0, a0, 20 (shamt=20)
+     "srli a0, a0, 19",
+     "srli a0, a0, 1",
+-    // ERRATA BUG2 patch: lw	ra, 20(sp) (offset=20,bits[4:0]=20)  // 4-byte Folded Reload
+-    "addi sp, sp, -4",
+-    "lw ra, 24(sp)",
+-    "addi sp, sp, 4",
+-    "j	57f",
+-    "56:", // .LBB1_73: in Loop: Header=BB1_12 Depth=1
+-    "li	t0, 0",
++    "lw	s1, 12(sp)", // 4-byte Folded Reload
++    "j	59f",
++    "58:", // .LBB1_76: in Loop: Header=BB1_12 Depth=1
++    "li	a3, 0",
+     "li	a0, 0",
+-    "57:", // .LBB1_74: in Loop: Header=BB1_12 Depth=1
+-    "lw	a5, 32(sp)", // 4-byte Folded Reload
+-    "slli	a1, a5, 24",
++    "59:", // .LBB1_77: in Loop: Header=BB1_12 Depth=1
++    "lw	a1, 24(sp)", // 4-byte Folded Reload
++    "sw	a1, 24(sp)", // 4-byte Folded Spill
++    "slli	a1, a1, 24",
+     "srli	a1, a1, 12",
+     "lui	a2, 724992",
+     "or	a0, a0, a2",
+@@ -550,33 +560,32 @@ bio_code_aligned!(mesh_bio_code, BM_MESH_BIO_START, BM_MESH_BIO_END,
+     // --- inline asm begin ---
+     "mv	x19, a0",
+     // --- inline asm end ---
+-    "lui	s0, 65536",
+-    "beqz	ra, 59f",
++    "beqz	s1, 61f",
+     // in Loop: Header=BB1_12 Depth=1
+     "li	a0, 0",
+-    "li	a3, 0",
+-    "lw	a4, 16(sp)", // 4-byte Folded Reload
+-    "58:", // .LBB1_76: Parent Loop BB1_12 Depth=1
++    "li	a2, 0",
++    "lw	a4, 8(sp)", // 4-byte Folded Reload
++    "60:", // .LBB1_79: Parent Loop BB1_12 Depth=1
+     // =>  This Inner Loop Header: Depth=2
+     "lw	a1, 0(a4)",
+-    "srl	a2, t0, a3",
+-    "slli	a2, a2, 31",
+-    "srli	a2, a2, 4",
++    "srl	a5, a3, a2",
++    "slli	a5, a5, 31",
++    "srli	a5, a5, 4",
+     "slli	a1, a1, 5",
+     "srli	a1, a1, 5",
+-    "or	a1, a1, a2",
++    "or	a1, a1, a5",
++    "lui	a5, 65536",
+     "add	a1, a1, a0",
+     // --- inline asm begin ---
+     "mv	x19, a1",
+     // --- inline asm end ---
+-    "addi	a3, a3, 1",
++    "addi	a2, a2, 1",
+     "addi	a4, a4, 4",
+-    "add	a0, a0, s0",
+-    "bne	t2, a3, 58b",
+-    "59:", // .LBB1_77: in Loop: Header=BB1_12 Depth=1
+-    "addi	a5, a5, 1",
+-    "sw	a5, 32(sp)", // 4-byte Folded Spill
+-    "lw	a5, 28(sp)", // 4-byte Folded Reload
+-    "li	s0, 1",
++    "add	a0, a0, a5",
++    "bne	t1, a2, 60b",
++    "61:", // .LBB1_80: in Loop: Header=BB1_12 Depth=1
++    "lw	a0, 24(sp)", // 4-byte Folded Reload
++    "addi	a0, a0, 1",
++    "sw	a0, 24(sp)", // 4-byte Folded Spill
+     "j	29b"
+ );
+diff --git a/libs/bio-lib/src/c/mesh/mod.rs b/libs/bio-lib/src/c/mesh/mod.rs
+index bec0dbf57..c340efba7 100644
+--- a/libs/bio-lib/src/c/mesh/mod.rs
++++ b/libs/bio-lib/src/c/mesh/mod.rs
+@@ -154,8 +154,16 @@ impl Mesh {
+ 
+         let mut bio_ss = Bio::new();
+         let resource_grant = bio_ss.claim_resources(&Self::resource_spec())?;
+-        // The core clock divider only sets the quantum; timing comes from x31.
+-        let config = CoreConfig { clock_mode: ClockMode::FixedDivider(0, 0) };
++        // The first single-pin line (if any) clocks this core's quantum, so the
++        // BIO can halt on its rising edge and timestamp it exactly (captouch's
++        // trick). Other timing comes from the free-running x31 counter.
++        let qpin = lines.iter().find(|l| l.is_single()).map(|l| l.drive);
++        let config = CoreConfig {
++            clock_mode: match qpin {
++                Some(p) => ClockMode::ExternalPin(BioPin::new(p)),
++                None => ClockMode::FixedDivider(0, 0),
++            },
++        };
+         bio_ss.init_core(resource_grant.cores[0], mesh_bio_code(), config)?;
+ 
+         let mut io_config = IoConfig::default();
+@@ -180,6 +188,7 @@ impl Mesh {
+         cfg.extend(lines.iter().map(|l| 1u32 << l.sense));
+         cfg.push(settle);
+         cfg.push(timeout);
++        cfg.push(qpin.map(|p| 1u32 << p).unwrap_or(0));
+         for w in cfg {
+             let start = Instant::now();
+             while tx.csr.rf(bio_bdma::SFR_FLEVEL_PCLK_REGFIFO_LEVEL2) >= 7 {
+-- 
+2.54.0 (Apple Git-157)
+

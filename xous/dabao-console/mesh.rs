@@ -20,8 +20,10 @@ const LOG_MAGIC: u32 = 0x4D45_5348; // "MESH"
 
 const DEFAULT_SETTLE: u32 = 1200; // ~1.7 us
 const DEFAULT_TIMEOUT: u32 = 20_000; // ~29 us
-/// bare board default: four single-pin pads you can touch (PB1..PB4 are BIO 1..4)
-const DEFAULT_LINES: [MeshLine; 2] = [MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 2 }];
+/// bare-board default: the PB1 pad (BIO pin 1), timed by hardware edge capture.
+/// Add loops with `mesh lines 1 0:8 3:9` (the first single pin gets edge capture;
+/// further single pins are polled, which is coarse on silicon: ~21 cycles/sample).
+const DEFAULT_LINES: [MeshLine; 1] = [MeshLine { drive: 1, sense: 1 }];
 
 struct Policy {
     enroll: usize,
@@ -135,9 +137,11 @@ impl MeshCmd {
             lines: DEFAULT_LINES.to_vec(),
             settle: DEFAULT_SETTLE,
             timeout: DEFAULT_TIMEOUT,
-            // same band as sim/attack_matrix.py: +-10 % or 16 cycles (23 ns), whichever is wider
+            // same band as sim/attack_matrix.py: +-10 % or 24 cycles (34 ns), whichever is
+            // wider. The floor must exceed one polling step, or an edge sitting on a
+            // sample boundary flips between adjacent samples and false-alarms.
             rel_pct: 10,
-            abs: 16,
+            abs: 24,
             confirm: 2,
             enroll: 32,
             keystore: None,
@@ -239,7 +243,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
 
     fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
         let mut ret = String::new();
-        let helpstring = "mesh [lines <p|d:s>...] [tol <pct> <cycles>] [seal] [status] [watch [rounds]] [scan [rounds]] [forget]\n\
+        let helpstring = "mesh [lines <p|d:s>...] [tol <pct> <cycles>] [seal] [status] [watch [rounds]] [scan [rounds]] [forget] [reboot]\n\
             pins are BIO numbers: 0-15 = PB0-15, 16-31 = PC0-15";
         let tokens: Vec<&str> = args.split_whitespace().collect();
         match tokens.first().copied() {
@@ -274,12 +278,31 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
             Some("status") => {
                 write!(ret, "{}", self.vault_status(env)).ok();
             }
+            Some("reboot") => {
+                // SoC reboot; a Dabao comes back up in boot1 (UF2 drive + console),
+                // which saves a trip to the RESET button when reflashing.
+                match susres::Susres::new_without_hook(&env.xns) {
+                    Ok(s) => {
+                        log::info!("MESH rebooting SoC");
+                        s.reboot(true).ok();
+                    }
+                    Err(e) => {
+                        write!(ret, "couldn't reach susres: {:?}", e).ok();
+                    }
+                }
+            }
             Some("forget") => {
                 self.ks(env).write_app_key(LOG_SLOT, &[0u8; 32]).ok();
                 write!(ret, "tamper log cleared").ok();
             }
             Some("scan") | Some("watch") => {
                 let watch = tokens[0] == "watch";
+                // Keep console traffic low: bursts of log lines followed by typing
+                // have stalled the Dabao's USB console (echo stops mid-line).
+                // `scan N v` prints every round; plain `scan` prints a summary.
+                let verbose = tokens.get(2) == Some(&"v");
+                let mut hist: Vec<Vec<u32>> = vec![Vec::new(); self.lines.len()];
+                let mut mm_rounds = 0u32;
                 let rounds: u32 =
                     tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { u32::MAX } else { 50 });
                 let mut mesh = match Mesh::new(&self.lines, self.settle, self.timeout) {
@@ -308,7 +331,14 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     let r = match mesh.round(challenge, std::time::Duration::from_millis(50)) {
                         Ok(r) => r,
                         Err(e) => {
-                            log::info!("MESH error {:?}", e);
+                            // A pad timed by edge capture that never rises (shorted
+                            // low) stalls the BIO: no report is itself a tamper.
+                            log::info!("MESH no report from BIO: {:?}", e);
+                            if watch && policy.armed() {
+                                self.zeroize(env, 0xFF, Reason::NoEdge, k);
+                                log::info!("MESH TAMPER reason=NoReport");
+                                log::info!("MESH ZEROIZED {}", self.vault_status(env));
+                            }
                             break;
                         }
                     };
@@ -326,7 +356,20 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     } else {
                         "enrolling".to_string()
                     };
-                    if !findings.is_empty() || k % 10 == 0 || !watch || (policy.armed() && !was_armed) {
+                    if !watch {
+                        for (i, d) in r.delays.iter().enumerate() {
+                            hist[i].push(*d);
+                        }
+                        if r.mismatch != 0 {
+                            mm_rounds += 1;
+                        }
+                    }
+                    let interesting = if watch {
+                        !findings.is_empty() || k % 50 == 0 || (policy.armed() && !was_armed)
+                    } else {
+                        verbose
+                    };
+                    if interesting {
                         log::info!("{}", Self::fmt_round(k, &r, &state));
                     }
                     if policy.armed() && !was_armed {
@@ -339,6 +382,29 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     }
                     k += 1;
                     env.ticktimer.sleep_ms(if watch { 20 } else { 5 }).ok();
+                }
+                if !watch {
+                    for (i, h) in hist.iter_mut().enumerate() {
+                        if h.is_empty() {
+                            continue;
+                        }
+                        h.sort();
+                        let ns = |c: u32| c as f32 * 1e9 / FCLK_HZ as f32;
+                        writeln!(
+                            ret,
+                            "line {} {:?}: min {} med {} max {} cycles ({:.0}/{:.0}/{:.0} ns)",
+                            i,
+                            self.lines[i],
+                            h[0],
+                            h[h.len() / 2],
+                            h[h.len() - 1],
+                            ns(h[0]),
+                            ns(h[h.len() / 2]),
+                            ns(h[h.len() - 1])
+                        )
+                        .ok();
+                    }
+                    writeln!(ret, "static mismatches in {} rounds", mm_rounds).ok();
                 }
                 write!(ret, "mesh done after {} rounds", k).ok();
             }
