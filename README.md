@@ -171,6 +171,10 @@ python3 sim/serve.py                        # dashboard on http://127.0.0.1:8077
 
 `brew install verilator lz4` on macOS. The patched Makefile finds Homebrew's lz4.
 
+Checked from a fresh clone: the rebuilt `bio/mesh/mesh.bin` is byte-identical
+to the committed one (only the timestamp line of the generated `mesh.rs`
+changes), and the co-simulation reproduces the results.
+
 ### On a Dabao
 
 ```sh
