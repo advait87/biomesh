@@ -47,6 +47,7 @@ reflash + reboot, mesh status  vault EMPTY | tamper events 1 (last: line 0 reaso
 |---|---|---|
 | untouched, short runs | 280 | 51 – 53 |
 | untouched, 7 min watch | 20,000 | 52 – 54 (slow thermal drift, no alarm) ([log](docs/silicon/watch-clean-20000.txt)) |
+| untouched, final firmware, 10 min watch | 30,000 | 51 – 53, no alarm, vault still sealed ([log](docs/silicon/watch-clean-30000-final.txt)) |
 | fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 |
 | fingertip edge on PB1 + GND (the zeroize run) | — | 56 – 57 |
 | plastic stylus tip / printed label only | — | no change (insulators) |
@@ -77,13 +78,15 @@ and counts probe rounds (~5 µs each) until the vault is zeroized.
 | cut | wire severed | 20/20 | 2 |
 | short to GND | | 20/20 | 2 |
 | short to 3V3 | | 20/20 | 2 |
-| bridge | two mesh wires shorted together | 20/20 | 2 (worst 5) |
+| bridge | two mesh wires shorted together | 20/20 | 2 (worst 3) |
 | replay | wire cut, sense pin fed a recording of an earlier session | 20/20 | 2 |
 | touch pad +5 / +30 pF | finger on a bare single-pin pad (edge capture) | 10/10 | 2 |
-| probe +5 pF | fine probe on a polled 15–35 pF loop: the sensitivity floor | 13/20 | 3 |
+| probe +5 pF | fine probe on a polled 15–35 pF loop: the sensitivity floor | 13/20 | 2 |
 
-**False alarms: 0 in 12,000 clean armed rounds.** Detector band: ±10 % of
-the enrolled delay or 24 cycles, whichever is wider. Two rounds is by design:
+**False alarms: 0 in 12,000 clean armed rounds.** Detector band for loops:
+±10 % of the tracked baseline or 24 cycles, whichever is wider; for
+edge-captured pads, 3 counts absolute. The baseline follows slow drift (1/64
+EWMA on clean rounds). Two rounds is by design:
 one anomalous round is a "suspect", two in a row confirm (≈10 µs). A bridge
 only shows on rounds where the random challenge drives the two shorted lines
 to different levels (half of them), hence its longer tail.

@@ -6,12 +6,12 @@ Each trial: a freshly randomized 4-loop mesh (loop C drawn from 15-35 pF, 10 kΩ
 | attack | what it models | detected | median rounds | worst rounds |
 |---|---|---|---|---|
 | probe (15) | 10x scope probe on the wire (+15 pF) | 20/20 | 2.0 | 2 |
-| probe (5) | light touch / fine probe (+5 pF) | 13/20 | 3 | 33 |
+| probe (5) | light touch / fine probe (+5 pF) | 13/20 | 2 | 23 |
 | bypass (0.25) | jumper bridging 75% of the loop | 20/20 | 2.0 | 2 |
 | cut | wire severed | 20/20 | 2.0 | 2 |
 | gnd | wire shorted to GND | 20/20 | 2.0 | 2 |
 | vcc | wire shorted to 3V3 | 20/20 | 2.0 | 2 |
-| bridge | two loops shorted together | 20/20 | 2.0 | 5 |
+| bridge | two loops shorted together | 20/20 | 2.0 | 3 |
 | replay | loop cut, sense pin fed a recording | 20/20 | 2.0 | 2 |
 
 **Bare-board touch pad** (single-pin line, 47 kΩ pull-up, 6-10 pF pad): 10/10 touches detected (+5 pF and +30 pF), median 2.0 rounds.

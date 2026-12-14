@@ -19,8 +19,8 @@
    "detected": 13,
    "missed": 7,
    "false_alarms": 0,
-   "rounds_median": 3,
-   "rounds_max": 33
+   "rounds_median": 2,
+   "rounds_max": 23
   },
   {
    "attack": "bypass",
@@ -75,7 +75,7 @@
    "missed": 0,
    "false_alarms": 0,
    "rounds_median": 2.0,
-   "rounds_max": 5
+   "rounds_max": 3
   },
   {
    "attack": "replay",
@@ -178,7 +178,7 @@
   {
    "extra_pf": 5.0,
    "rounds": 2,
-   "us": 310.29714285714283,
+   "us": 310.3885714285714,
    "verdict": "probe (added capacitance)"
   },
   {
