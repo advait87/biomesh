@@ -16,11 +16,11 @@
    "arg": 5.0,
    "desc": "light touch / fine probe (+5 pF)",
    "trials": 20,
-   "detected": 17,
-   "missed": 3,
+   "detected": 13,
+   "missed": 7,
    "false_alarms": 0,
-   "rounds_median": 2,
-   "rounds_max": 3
+   "rounds_median": 3,
+   "rounds_max": 33
   },
   {
    "attack": "bypass",
@@ -75,7 +75,7 @@
    "missed": 0,
    "false_alarms": 0,
    "rounds_median": 2.0,
-   "rounds_max": 6
+   "rounds_max": 5
   },
   {
    "attack": "replay",
@@ -116,75 +116,75 @@
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
-   "round_us": 4.937142857142857
+   "round_us": 5.211428571428572
   },
   {
    "rounds": 2000,
    "alarms": 0,
    "suspect_rounds": 0,
    "armed_at": 15,
-   "round_us": 5.211428571428572
+   "round_us": 5.485714285714287
   }
  ],
  "bare_touch": [
   {
    "extra_pf": 5.0,
    "rounds": 2,
-   "us": 291.46285714285716,
+   "us": 309.3828571428572,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 293.2,
+   "us": 311.0285714285714,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 5.0,
    "rounds": 2,
-   "us": 291.46285714285716,
+   "us": 309.3828571428572,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 293.1085714285714,
+   "us": 311.0285714285714,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 5.0,
    "rounds": 2,
-   "us": 291.55428571428575,
+   "us": 309.4742857142857,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 293.2,
+   "us": 311.12,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 5.0,
    "rounds": 2,
-   "us": 290.5485714285714,
+   "us": 296.67428571428576,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 292.19428571428574,
+   "us": 298.32,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 5.0,
    "rounds": 2,
-   "us": 304.2628571428572,
+   "us": 310.29714285714283,
    "verdict": "probe (added capacitance)"
   },
   {
    "extra_pf": 30.0,
    "rounds": 2,
-   "us": 305.9085714285714,
+   "us": 312.0342857142857,
    "verdict": "probe (added capacitance)"
   }
  ],
@@ -193,7 +193,7 @@
   "alarms": 0,
   "suspect_rounds": 0,
   "armed_at": 15,
-  "round_us": 5.485714285714287
+  "round_us": 5.76
  },
  "round_us": 5.211428571428572
 }

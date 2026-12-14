@@ -137,6 +137,9 @@ class BioSim:
                 {"cmd": "io_config", "mode": "overwrite"},
                 *[{"cmd": "monitor", "signal": "gpio_out", "bit": ln.drive_pin} for ln in world.lines],
                 *[{"cmd": "monitor", "signal": "gpio_dir", "bit": ln.drive_pin} for ln in world.lines if ln.single],
+                *([{"cmd": "clock", "core": 0, "style": "external",
+                     "pin": next(ln.drive_pin for ln in world.lines if ln.single)}]
+                  if any(ln.single for ln in world.lines) else []),
                 {"cmd": "start", "cores": [0]},
                 {"cmd": "serve", "port": port, "mode": "driven", "wait_for_client": True},
             ],
@@ -290,7 +293,7 @@ class Round:
 class Detector:
     """Host-side policy. Mirrors what the Xous tamper service does on silicon."""
 
-    def __init__(self, n: int, enroll_rounds: int = 16, rel_tol: float = 0.10, abs_tol: int = 16,
+    def __init__(self, n: int, enroll_rounds: int = 16, rel_tol: float = 0.10, abs_tol: int = 24,
                  confirm: int = 2):
         self.n, self.enroll_rounds = n, enroll_rounds
         self.rel_tol, self.abs_tol, self.confirm = rel_tol, abs_tol, confirm
@@ -369,7 +372,8 @@ class MeshSim:
         n = len(world_lines)
         self.n = n
         self.sim.fifo_write(2, n, *[1 << ln.drive_pin for ln in world_lines],
-                            *[1 << ln.sense_pin for ln in world_lines], settle_cycles, timeout_cycles)
+                            *[1 << ln.sense_pin for ln in world_lines], settle_cycles, timeout_cycles,
+                            next((1 << ln.drive_pin for ln in world_lines if ln.single), 0))
         self.det = Detector(n)
         self.recording: list[tuple[int, int]] = []     # (cycle offset, value) for replay attacks
         self.outstanding = 0

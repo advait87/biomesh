@@ -31,7 +31,8 @@
 // (FIFO0 is held by dabao-console's BIO loader; FIFO1 is free for other users.)
 //
 // Host -> BIO, FIFO2 (once at start):
-//   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles
+//   n_lines, drive_mask[0..n), sense_mask[0..n), settle_cycles, timeout_cycles,
+//   qpin_mask (single-pin line timed by quantum edge capture, 0 = none)
 // Host -> BIO, FIFO2 (every round):
 //   challenge (random word)
 // BIO -> host, FIFO3 (every round):
@@ -77,6 +78,9 @@ void main(void) {
     }
     uint32_t settle = pop_fifo2();
     uint32_t timeout = pop_fifo2();
+    // Pad whose rising edge clocks this core's quantum (host sets the core to
+    // ExternalPin mode on it): timed by hardware edge capture, 0 = none.
+    uint32_t qpin = pop_fifo2();
 
     set_gpio_mask(diff_drive | all_sense);
     set_input_pins(all_sense);
@@ -118,6 +122,18 @@ void main(void) {
                 // static check for pads: driven low, it must read low. If not,
                 // the pad is shorted high (or the drive path is broken).
                 if (read_gpio_pins() & s) mismatch |= (1u << i);
+                if (s == qpin) {
+                    // Hardware edge capture, as dabao's captouch does: release the
+                    // pad and halt until its rising edge clocks the quantum, then
+                    // read the 700 MHz counter. No polling, so no sampling step.
+                    // (A pad shorted low never wakes us: the host's round
+                    // timeout catches that and fails secure.)
+                    t0 = aclk_counter();
+                    set_input_pins(s);
+                    wait_quantum();
+                    d = elapsed(t0);
+                    goto store;
+                }
                 t0 = aclk_counter();
                 set_input_pins(s);
                 // A bare pad recharges in tens of cycles, under one poll step.
@@ -149,16 +165,18 @@ void main(void) {
             // Unrolled: 8 bare pin samples (read/and/branch, ~10 fabric cycles
             // each) between timeout checks, so the timestamp resolution is one
             // sample rather than one sample + the timeout arithmetic.
+            // The timeout is a countdown, not a timer read: computing
+            // elapsed() between sample groups left a ~33-cycle blind window, and
+            // an edge landing in it read one window late (bimodal timing that
+            // crossed the detector band). A decrement + branch is ~7 cycles.
+            // Each group of 8 samples takes >= 64 cycles, so the budget is a
+            // conservative over-estimate of the timeout; the exact delay is still
+            // measured with x31 below.
+            uint32_t budget = (timeout >> 6) + 1;
             if (edge) {
-                while (1) {
-                    POLL8(read_gpio_pins() & s);
-                    if (elapsed(t0) > timeout) break;
-                }
+                do { POLL8(read_gpio_pins() & s); } while (--budget);
             } else {
-                while (1) {
-                    POLL8(!(read_gpio_pins() & s));
-                    if (elapsed(t0) > timeout) break;
-                }
+                do { POLL8(!(read_gpio_pins() & s)); } while (--budget);
             }
         arrived:
             d = elapsed(t0);

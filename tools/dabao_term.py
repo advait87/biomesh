@@ -13,7 +13,7 @@ ap.add_argument("--wait", type=float, default=1.5, help="seconds to keep reading
 ap.add_argument("--until", default=None, help="stop early once this text appears")
 a = ap.parse_args()
 
-with serial.Serial(a.port, 1_000_000, timeout=0.1) as s:
+with serial.Serial(a.port, 1_000_000, timeout=0.1, write_timeout=2) as s:
     s.reset_input_buffer()
     s.write((a.line + "\r\n").encode())
     end, buf = time.time() + a.wait, b""

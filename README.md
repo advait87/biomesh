@@ -12,23 +12,35 @@ that sit directly on the GPIO pins and count time in 700 MHz fabric cycles.
   round and checks that each far end reads it back. A cut, a short to a rail,
   a bridge between wires, or a recorded signal replayed into a cut wire all
   break the challenge, and they can't be pre-recorded or predicted.
-- The same core then **times every wire's edge to the cycle** (1.43 ns tick,
-  ~17 ns sampling step). That RC delay is a physical fingerprint of the
-  wire: a scope probe or finger *adds* capacitance (slower), a bypass jumper
-  *removes* most of the loop (faster), a cut never arrives.
+- The same core then **times every wire's edge** against its free-running
+  700 MHz counter. That RC delay is a physical fingerprint of the wire: a
+  scope probe or finger *adds* capacitance (slower), a bypass jumper *removes*
+  most of the loop (faster), a cut never arrives. Bare pads are timed by
+  hardware edge capture: the pad itself clocks the BIO core's quantum, so the
+  edge is timestamped to the cycle with no polling.
 - A Xous command (`mesh`) on the main CPU enrolls the fingerprint, watches,
   and on a confirmed anomaly **zeroizes a secret sealed in RRAM** (keystore
   app-key slot 200, owned by the separate keystore process) and records the
   event in a tamper log that survives reboot (slot 201).
 
-The whole BIO program is 646 bytes. It runs, unmodified, on the chip and in
-[bio-sim](https://github.com/baochip/bio-sim) against the Baochip's own RTL.
+The whole BIO program is under 1 KB of C. The same binary runs on the chip and
+in [bio-sim](https://github.com/baochip/bio-sim) against the Baochip's own RTL.
 
-> Status, 13 Dec: simulation results below are final and reproducible.
-> On-silicon validation (bare-board touch-pad lines) is in progress; the
-> full wired-mesh rig will be shown on the demo call.
+## Results on silicon (Dabao, bare board)
 
-## Results (BIO RTL co-simulation)
+A bare Dabao has no wires to cut, but its pads are mesh lines: `mesh` on the
+stock board watches the `PB1` pad with hardware edge capture.
+
+| PB1 pad | rounds | BIO `x31` counts from release to rising edge |
+|---|---|---|
+| untouched | 80 | **52**, every round |
+| fingertip | 40 | **121 – 302** (median ≈ 163) |
+
+The lowest touched reading is more than twice the untouched one. Logs:
+[`docs/silicon/`](docs/silicon/). The wired-loop mesh is demonstrated in
+simulation below and live on the demo call ([rig](docs/DEMO-RIG.md)).
+
+## Results in simulation (BIO RTL co-simulation)
 
 `python3 sim/attack_matrix.py` co-simulates the unmodified BIO RTL against a
 physical model of the mesh (RC loops, 10 kΩ drive, 15–35 pF per loop drawn at
@@ -42,21 +54,22 @@ and counts probe rounds (~5 µs each) until the vault is zeroized.
 | cut | wire severed | 20/20 | 2 |
 | short to GND | | 20/20 | 2 |
 | short to 3V3 | | 20/20 | 2 |
-| bridge | two mesh wires shorted together | 20/20 | 2 (worst 6) |
+| bridge | two mesh wires shorted together | 20/20 | 2 (worst 5) |
 | replay | wire cut, sense pin fed a recording of an earlier session | 20/20 | 2 |
-| touch pad +5 / +30 pF | finger on a bare single-pin pad | 10/10 | 2 |
-| probe +5 pF | fine probe on a 15–35 pF loop: the sensitivity floor | 17/20 | 2 |
+| touch pad +5 / +30 pF | finger on a bare single-pin pad (edge capture) | 10/10 | 2 |
+| probe +5 pF | fine probe on a polled 15–35 pF loop: the sensitivity floor | 13/20 | 3 |
 
 **False alarms: 0 in 12,000 clean armed rounds.** Detector band: ±10 % of
-the enrolled delay or 16 cycles (23 ns), whichever is wider. Two rounds is by
-design: one anomalous round is a "suspect", two in a row confirm (≈10 µs). A
-bridge only shows on rounds where the random challenge drives the two shorted
-lines to different levels (half of them), hence its longer tail.
+the enrolled delay or 24 cycles, whichever is wider. Two rounds is by design:
+one anomalous round is a "suspect", two in a row confirm (≈10 µs). A bridge
+only shows on rounds where the random challenge drives the two shorted lines
+to different levels (half of them), hence its longer tail.
 
-The band was chosen from a sweep (±6–20 %, 6–24 cycles): every setting kept
-0 false alarms, and the 16-cycle floor, not the percentage, sets the +5 pF
-floor. We took the widest band with the best sensitivity, since silicon will
-be noisier than the model.
+Why 24 cycles: polled loop lines are sampled in steps, and an edge sitting on
+a step boundary reads one step early or late from round to round. A floor
+tighter than one step false-alarms (we measured it: 11 alarms per 12,000
+rounds at 16 cycles), so the floor sits just above a step. That is what limits
+the +5 pF loop probe; pads with edge capture have no such step.
 
 Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
 [`docs/attack-matrix.json`](docs/attack-matrix.json).

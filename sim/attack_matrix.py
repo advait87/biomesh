@@ -81,7 +81,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--clean-rounds", type=int, default=2000)
     ap.add_argument("--rel", type=float, default=0.10, help="detector relative tolerance")
-    ap.add_argument("--abs", type=int, default=16, help="detector absolute tolerance (cycles)")
+    ap.add_argument("--abs", type=int, default=24, help="detector absolute tolerance (cycles)")
     ap.add_argument("--port-base", type=int, default=5700, help="bio-sim ports (use distinct ranges to run in parallel)")
     ap.add_argument("--no-write", action="store_true", help="print only; don't overwrite docs/")
     a = ap.parse_args()
