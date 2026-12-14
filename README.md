@@ -29,16 +29,39 @@ in [bio-sim](https://github.com/baochip/bio-sim) against the Baochip's own RTL.
 ## Results on silicon (Dabao, bare board)
 
 A bare Dabao has no wires to cut, but its pads are mesh lines: `mesh` on the
-stock board watches the `PB1` pad with hardware edge capture.
+stock board watches the `PB1` pad with hardware edge capture. Everything below
+ran on a Dabao under Xous with this repo's firmware.
 
-| PB1 pad | rounds | BIO `x31` counts from release to rising edge |
+**Touch → zeroize, end to end** ([log](docs/silicon/watch-touch-zeroize.txt)):
+
+```
+mesh seal                      vault SEALED fp=86154c28 | tamper events 0
+mesh watch 20000               MESH armed baseline=[[52, 52]]
+  (fingertip on PB1 + GND)     MESH 19634 d=56r suspect [(0, SlowEdge)]
+                               MESH 19635 d=57r TAMPER line=0 reason=SlowEdge
+                               MESH ZEROIZED vault EMPTY | tamper events 1
+reflash + reboot, mesh status  vault EMPTY | tamper events 1 (last: line 0 reason 3 round 19635)
+```
+
+| PB1 pad | rounds | BIO `x31` counts, release → rising edge |
 |---|---|---|
-| untouched | 80 | **52**, every round |
-| fingertip | 40 | **121 – 302** (median ≈ 163) |
+| untouched, short runs | 280 | 51 – 53 |
+| untouched, 7 min watch | 20,000 | 52 – 54 (slow thermal drift, no alarm) ([log](docs/silicon/watch-clean-20000.txt)) |
+| fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 |
+| fingertip edge on PB1 + GND (the zeroize run) | — | 56 – 57 |
+| plastic stylus tip / printed label only | — | no change (insulators) |
 
-The lowest touched reading is more than twice the untouched one. Logs:
-[`docs/silicon/`](docs/silicon/). The wired-loop mesh is demonstrated in
-simulation below and live on the demo call ([rig](docs/DEMO-RIG.md)).
+- **The secret survives what it should and not what it shouldn't:** it stayed
+  sealed across a crash, a power cycle and a reflash, and the tamper log
+  survived a reflash. Both live in RRAM app-key slots behind the keystore
+  process.
+- **What a "touch" is here:** skin bridging PB1 to the GND pad next to it leaks
+  current against the weak pull-up (resistive) and adds capacitance, so the
+  pad rises late. The detector rule for edge-captured pads is absolute: more
+  than 3 counts above a slowly tracked baseline, two rounds in a row.
+
+The wired-loop mesh is shown in simulation below and live on the demo call
+([rig](docs/DEMO-RIG.md)).
 
 ## Results in simulation (BIO RTL co-simulation)
 
@@ -157,16 +180,28 @@ cargo xtask install-toolchain --force
 cargo xtask dabao dabao-console             # target/riscv32imac-unknown-xous-elf/release/*.uf2
 ```
 
-Flash `loader.uf2`, `xous.uf2`, `apps.uf2` over the UF2 drive. **Flashing a
-developer-signed image puts the chip in developer mode and erases its factory
-secrets:** test secrets only. Then on the USB serial console:
+Plug the Dabao in (it starts in boot1 and mounts a `BAOCHIP` drive) and run
+`tools/flash.sh` (copies the three `.uf2` in order, boots, checks `ver xous`).
+**A developer-signed image runs only in developer mode, and entering
+developer mode erases the chip's factory secrets:** test secrets only.
+
+Talk to the console through one persistent session (opening and closing the
+port per command stalled the Dabao console for us):
+
+```sh
+cd some-log-dir && python3 tools/dabao_bridge.py &      # logs to console.log
+tools/dabao_run.sh "mesh scan 200" "mesh done"          # send one command, print its output
+```
 
 ```
-mesh lines 1 2        # BIO pins 1,2 = PB1,PB2 as touch pads (or 0:8 1:9 for wire loops)
-mesh scan 20          # raw timing, no policy
-mesh seal             # 32 random bytes from the TRNG into RRAM slot 200
-mesh watch            # enroll, arm, watch; touch a pad -> ZEROIZED
-mesh status           # vault state + persistent tamper log
+mesh                  # help
+mesh scan 200         # timing summary for the PB1 pad (or your lines), no policy
+mesh seal             # 32 TRNG bytes into RRAM app-key slot 200
+mesh watch            # enroll, arm, watch ~6000 rounds; fingertip on PB1+GND -> ZEROIZED
+mesh status           # vault state + persistent tamper log (slot 201)
+mesh lines 1 0:8 3:9  # PB1 pad (edge capture) + two wire loops (drive:sense, BIO pin numbers)
+mesh tol 10 24 3      # loop band %, loop floor, pad floor (counts)
+mesh reboot           # back to boot1 for reflashing, no button needed
 ```
 
 ## Things we found on the way
@@ -186,6 +221,18 @@ mesh status           # vault state + persistent tamper log
   false alarms). Fixed in the patch, along with driven-mode `evt` streaming,
   `fifo_write`, absolute-time `inject_at`, cycle-accurate `ran` replies and a
   Homebrew build fix.
+- **On silicon a BIO pin read costs ~21 `x31` counts**, about twice what
+  bio-sim shows. A bare pad recharges faster than that polling step, so
+  polled pads read a flat number no matter what touched them. The fix was the
+  trick dabao's captouch uses: clock the core's quantum from the pad and
+  `wait_quantum()` on its rising edge, then read `x31`. Exact, and no polling.
+- **Pads sit next to `RUN`.** A fingertip or a 3.5 mm plug on PB1 also touched
+  `RUN`, which disturbed the chip (USB console garbage, then the board dropped
+  off USB). Touch the PB1 and GND rings, never `RUN`.
+- **The Dabao USB console stalled after bursts of output followed by input**
+  (the echo stops mid-word). Our commands now print summaries instead of a line
+  per round, and `tools/dabao_bridge.py` keeps one serial session open instead
+  of reopening the port per command.
 - **Zig 0.15 can't link its build runner on macOS 27.** The riscv32
   cross-compile itself is fine, so `tools/bio-build.sh` runs the same two
   steps as `build.zig` directly.
@@ -193,9 +240,16 @@ mesh status           # vault state + persistent tamper log
 ## Limits (honest)
 
 - The physical model is first-order RC with Gaussian edge jitter. Real
-  boards add crosstalk, temperature drift and supply noise: enrollment and
-  the tolerance band absorb slow drift, and silicon numbers will replace
-  these as they come in.
+  boards add crosstalk, temperature drift and supply noise. On silicon the
+  bare pad drifted 2 counts in 7 minutes; the baseline tracker (1/64 EWMA on
+  clean rounds) follows that. The flip side: a capacitive creep slower than
+  the tracker would be absorbed, not flagged. A production design would bound
+  total drift from enrollment.
+- On silicon the touch margin on a bare pad is small for a light touch (56–57
+  vs a 52–54 baseline). A real deployment puts a guard trace or enclosure foil
+  on the pad, which is what the loop mesh and the demo rig do.
+- The wired loop mesh is validated in co-simulation; on silicon only the bare
+  pad has been run so far (the board has no headers until the demo call).
 - A bridge is modelled as wired-AND; a real short between two push-pull
   drivers is a contention level that may read either way, which the random
   challenge still catches on the rounds where the two lines disagree.

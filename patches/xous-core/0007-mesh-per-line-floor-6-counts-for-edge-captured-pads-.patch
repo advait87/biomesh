@@ -1,0 +1,106 @@
+From ade7c14980bcb2514c49a195290a429df0b6c421 Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Mon, 14 Dec 2026 15:17:41 +0530
+Subject: [PATCH 7/8] mesh: per-line floor (6 counts for edge-captured pads),
+ finite watch default
+---
+ apps-dabao/dabao-console/src/cmds/mesh.rs | 27 ++++++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+index 7e155facd..28f021542 100644
+--- a/apps-dabao/dabao-console/src/cmds/mesh.rs
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -19,6 +19,9 @@ const LOG_SLOT: usize = 201;
+ const LOG_MAGIC: u32 = 0x4D45_5348; // "MESH"
+ 
+ const DEFAULT_SETTLE: u32 = 1200; // ~1.7 us
++/// `watch` with no count runs ~2-3 minutes; the console reads no input while it
++/// runs, so an endless default would need a RESET to get the prompt back.
++const WATCH_DEFAULT_ROUNDS: u32 = 6000;
+ const DEFAULT_TIMEOUT: u32 = 20_000; // ~29 us
+ /// bare-board default: the PB1 pad (BIO pin 1), timed by hardware edge capture.
+ /// Add loops with `mesh lines 1 0:8 3:9` (the first single pin gets edge capture;
+@@ -29,6 +32,9 @@ struct Policy {
+     enroll: usize,
+     rel_pct: u32,
+     abs: u32,
++    /// per-line floor override: lines timed by hardware edge capture have no
++    /// sampling step (+-1 count), so they get a much tighter floor
++    floors: Vec<u32>,
+     confirm: u32,
+     samples: Vec<[Vec<u32>; 2]>,
+     base: Option<Vec<[u32; 2]>>,
+@@ -49,6 +55,7 @@ impl Policy {
+             enroll,
+             rel_pct,
+             abs,
++            floors: vec![abs; n],
+             confirm,
+             samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
+             base: None,
+@@ -96,7 +103,7 @@ impl Policy {
+             let e = ((r.edges >> i) & 1) as usize;
+             let d = r.delays[i];
+             let b = base[i][e];
+-            let slack = core::cmp::max(b * self.rel_pct / 100, self.abs);
++            let slack = core::cmp::max(b * self.rel_pct / 100, self.floors[i]);
+             let reason = if (r.mismatch >> i) & 1 != 0 {
+                 Some(Reason::StaticMismatch)
+             } else if d >= DELAY_TIMEOUT {
+@@ -126,6 +133,7 @@ pub struct MeshCmd {
+     timeout: u32,
+     rel_pct: u32,
+     abs: u32,
++    pad_floor: u32,
+     confirm: u32,
+     enroll: usize,
+     keystore: Option<keystore::Keystore>,
+@@ -142,6 +150,8 @@ impl MeshCmd {
+             // sample boundary flips between adjacent samples and false-alarms.
+             rel_pct: 10,
+             abs: 24,
++            // edge-captured pads read +-1 count (52 +-1 over 4,000+ rounds on silicon)
++            pad_floor: 6,
+             confirm: 2,
+             enroll: 32,
+             keystore: None,
+@@ -261,7 +271,14 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                     self.rel_pct = p.parse().unwrap_or(self.rel_pct);
+                     self.abs = a.parse().unwrap_or(self.abs);
+                 }
+-                write!(ret, "tolerance: {}% or {} cycles, confirm {} rounds", self.rel_pct, self.abs, self.confirm)
++                if let Some(f) = tokens.get(3) {
++                    self.pad_floor = f.parse().unwrap_or(self.pad_floor);
++                }
++                write!(
++                    ret,
++                    "tolerance: {}% or {} counts (edge-capture pad: {} counts), confirm {} rounds",
++                    self.rel_pct, self.abs, self.pad_floor, self.confirm
++                )
+                     .ok();
+             }
+             Some("seal") => {
+@@ -308,7 +325,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                 let mut win_min: Vec<u32> = vec![u32::MAX; self.lines.len()];
+                 let mut win_max: Vec<u32> = vec![0; self.lines.len()];
+                 let rounds: u32 =
+-                    tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { u32::MAX } else { 50 });
++                    tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { WATCH_DEFAULT_ROUNDS } else { 50 });
+                 let mut mesh = match Mesh::new(&self.lines, self.settle, self.timeout) {
+                     Ok(m) => m,
+                     Err(e) => {
+@@ -329,6 +346,10 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                     log::info!("MESH {}", self.vault_status(env));
+                 }
+                 let mut policy = Policy::new(self.lines.len(), self.enroll, self.rel_pct, self.abs, self.confirm);
++                // the first single-pin line is timed by hardware edge capture (see the driver)
++                if let Some(i) = self.lines.iter().position(|l| l.is_single()) {
++                    policy.floors[i] = self.pad_floor;
++                }
+                 let mut k = 0u32;
+                 while k < rounds {
+                     let challenge = env.trng.get_u32().unwrap_or(0);
+-- 
+2.54.0 (Apple Git-157)
+

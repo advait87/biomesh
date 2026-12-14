@@ -19,6 +19,9 @@ const LOG_SLOT: usize = 201;
 const LOG_MAGIC: u32 = 0x4D45_5348; // "MESH"
 
 const DEFAULT_SETTLE: u32 = 1200; // ~1.7 us
+/// `watch` with no count runs ~2-3 minutes; the console reads no input while it
+/// runs, so an endless default would need a RESET to get the prompt back.
+const WATCH_DEFAULT_ROUNDS: u32 = 6000;
 const DEFAULT_TIMEOUT: u32 = 20_000; // ~29 us
 /// bare-board default: the PB1 pad (BIO pin 1), timed by hardware edge capture.
 /// Add loops with `mesh lines 1 0:8 3:9` (the first single pin gets edge capture;
@@ -29,9 +32,17 @@ struct Policy {
     enroll: usize,
     rel_pct: u32,
     abs: u32,
+    /// per-line floor override: lines timed by hardware edge capture have no
+    /// sampling step (+-1 count), so they get a much tighter floor
+    floors: Vec<u32>,
+    /// per-line: apply the relative band? Edge-captured pads use the floor only.
+    use_rel: Vec<bool>,
     confirm: u32,
     samples: Vec<[Vec<u32>; 2]>,
     base: Option<Vec<[u32; 2]>>,
+    /// slow baseline tracker, 64x the running mean (EWMA, alpha = 1/64), updated
+    /// only on clean rounds: follows thermal drift, not a touch
+    track: Vec<[u32; 2]>,
     strikes: Vec<u32>,
 }
 
@@ -49,6 +60,9 @@ impl Policy {
             enroll,
             rel_pct,
             abs,
+            floors: vec![abs; n],
+            use_rel: vec![true; n],
+            track: vec![[0, 0]; n],
             confirm,
             samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
             base: None,
@@ -90,13 +104,19 @@ impl Policy {
             }
             return Vec::new();
         }
-        let base = self.base.as_ref().unwrap();
+        if self.track[0] == [0, 0] {
+            let base = self.base.as_ref().unwrap();
+            for i in 0..n {
+                self.track[i] = [base[i][0] * 64, base[i][1] * 64];
+            }
+        }
         let mut out = Vec::new();
         for i in 0..n {
             let e = ((r.edges >> i) & 1) as usize;
             let d = r.delays[i];
-            let b = base[i][e];
-            let slack = core::cmp::max(b * self.rel_pct / 100, self.abs);
+            let b = (self.track[i][e] + 32) / 64;
+            let rel = if self.use_rel[i] { b * self.rel_pct / 100 } else { 0 };
+            let slack = core::cmp::max(rel, self.floors[i]);
             let reason = if (r.mismatch >> i) & 1 != 0 {
                 Some(Reason::StaticMismatch)
             } else if d >= DELAY_TIMEOUT {
@@ -113,7 +133,12 @@ impl Policy {
                     self.strikes[i] += 1;
                     out.push((i, why, self.strikes[i] >= self.confirm));
                 }
-                None => self.strikes[i] = 0,
+                None => {
+                    self.strikes[i] = 0;
+                    // clean round: let the baseline follow slow drift
+                    let t = &mut self.track[i][e];
+                    *t = *t - *t / 64 + d;
+                }
             }
         }
         out
@@ -126,6 +151,7 @@ pub struct MeshCmd {
     timeout: u32,
     rel_pct: u32,
     abs: u32,
+    pad_floor: u32,
     confirm: u32,
     enroll: usize,
     keystore: Option<keystore::Keystore>,
@@ -142,6 +168,10 @@ impl MeshCmd {
             // sample boundary flips between adjacent samples and false-alarms.
             rel_pct: 10,
             abs: 24,
+            // edge-captured pads: absolute rule, no percentage. On silicon the bare
+            // PB1 pad read 52 +-1, drifting to 54 over 7 minutes (tracked); a
+            // fingertip read 56-302.
+            pad_floor: 3,
             confirm: 2,
             enroll: 32,
             keystore: None,
@@ -261,7 +291,14 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     self.rel_pct = p.parse().unwrap_or(self.rel_pct);
                     self.abs = a.parse().unwrap_or(self.abs);
                 }
-                write!(ret, "tolerance: {}% or {} cycles, confirm {} rounds", self.rel_pct, self.abs, self.confirm)
+                if let Some(f) = tokens.get(3) {
+                    self.pad_floor = f.parse().unwrap_or(self.pad_floor);
+                }
+                write!(
+                    ret,
+                    "tolerance: {}% or {} counts (edge-capture pad: {} counts), confirm {} rounds",
+                    self.rel_pct, self.abs, self.pad_floor, self.confirm
+                )
                     .ok();
             }
             Some("seal") => {
@@ -303,8 +340,12 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                 let verbose = tokens.get(2) == Some(&"v");
                 let mut hist: Vec<Vec<u32>> = vec![Vec::new(); self.lines.len()];
                 let mut mm_rounds = 0u32;
+                // watch: min/max per line over each 50-round log window, so a
+                // disturbance between logged rounds still shows up in the log
+                let mut win_min: Vec<u32> = vec![u32::MAX; self.lines.len()];
+                let mut win_max: Vec<u32> = vec![0; self.lines.len()];
                 let rounds: u32 =
-                    tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { u32::MAX } else { 50 });
+                    tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { WATCH_DEFAULT_ROUNDS } else { 50 });
                 let mut mesh = match Mesh::new(&self.lines, self.settle, self.timeout) {
                     Ok(m) => m,
                     Err(e) => {
@@ -325,6 +366,11 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     log::info!("MESH {}", self.vault_status(env));
                 }
                 let mut policy = Policy::new(self.lines.len(), self.enroll, self.rel_pct, self.abs, self.confirm);
+                // the first single-pin line is timed by hardware edge capture (see the driver)
+                if let Some(i) = self.lines.iter().position(|l| l.is_single()) {
+                    policy.floors[i] = self.pad_floor;
+                    policy.use_rel[i] = false;
+                }
                 let mut k = 0u32;
                 while k < rounds {
                     let challenge = env.trng.get_u32().unwrap_or(0);
@@ -364,8 +410,17 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                             mm_rounds += 1;
                         }
                     }
+                    for (i, d) in r.delays.iter().enumerate() {
+                        win_min[i] = win_min[i].min(*d);
+                        win_max[i] = win_max[i].max(*d);
+                    }
+                    if watch && k % 50 == 49 {
+                        log::info!("MESH window {}..{} min={:?} max={:?}", k - 49, k, win_min, win_max);
+                        win_min.iter_mut().for_each(|v| *v = u32::MAX);
+                        win_max.iter_mut().for_each(|v| *v = 0);
+                    }
                     let interesting = if watch {
-                        !findings.is_empty() || k % 50 == 0 || (policy.armed() && !was_armed)
+                        !findings.is_empty() || (policy.armed() && !was_armed)
                     } else {
                         verbose
                     };

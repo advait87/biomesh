@@ -1,0 +1,98 @@
+From a72843eca960fe0d11bbd2d269097a3e6038573b Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Mon, 14 Dec 2026 15:38:51 +0530
+Subject: [PATCH 8/8] mesh: absolute rule for edge-captured pads (3 counts) +
+ slow EWMA baseline tracking
+---
+ apps-dabao/dabao-console/src/cmds/mesh.rs | 33 ++++++++++++++++++-----
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+index 28f021542..900e8467d 100644
+--- a/apps-dabao/dabao-console/src/cmds/mesh.rs
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -35,9 +35,14 @@ struct Policy {
+     /// per-line floor override: lines timed by hardware edge capture have no
+     /// sampling step (+-1 count), so they get a much tighter floor
+     floors: Vec<u32>,
++    /// per-line: apply the relative band? Edge-captured pads use the floor only.
++    use_rel: Vec<bool>,
+     confirm: u32,
+     samples: Vec<[Vec<u32>; 2]>,
+     base: Option<Vec<[u32; 2]>>,
++    /// slow baseline tracker, 64x the running mean (EWMA, alpha = 1/64), updated
++    /// only on clean rounds: follows thermal drift, not a touch
++    track: Vec<[u32; 2]>,
+     strikes: Vec<u32>,
+ }
+ 
+@@ -56,6 +61,8 @@ impl Policy {
+             rel_pct,
+             abs,
+             floors: vec![abs; n],
++            use_rel: vec![true; n],
++            track: vec![[0, 0]; n],
+             confirm,
+             samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
+             base: None,
+@@ -97,13 +104,19 @@ impl Policy {
+             }
+             return Vec::new();
+         }
+-        let base = self.base.as_ref().unwrap();
++        if self.track[0] == [0, 0] {
++            let base = self.base.as_ref().unwrap();
++            for i in 0..n {
++                self.track[i] = [base[i][0] * 64, base[i][1] * 64];
++            }
++        }
+         let mut out = Vec::new();
+         for i in 0..n {
+             let e = ((r.edges >> i) & 1) as usize;
+             let d = r.delays[i];
+-            let b = base[i][e];
+-            let slack = core::cmp::max(b * self.rel_pct / 100, self.floors[i]);
++            let b = (self.track[i][e] + 32) / 64;
++            let rel = if self.use_rel[i] { b * self.rel_pct / 100 } else { 0 };
++            let slack = core::cmp::max(rel, self.floors[i]);
+             let reason = if (r.mismatch >> i) & 1 != 0 {
+                 Some(Reason::StaticMismatch)
+             } else if d >= DELAY_TIMEOUT {
+@@ -120,7 +133,12 @@ impl Policy {
+                     self.strikes[i] += 1;
+                     out.push((i, why, self.strikes[i] >= self.confirm));
+                 }
+-                None => self.strikes[i] = 0,
++                None => {
++                    self.strikes[i] = 0;
++                    // clean round: let the baseline follow slow drift
++                    let t = &mut self.track[i][e];
++                    *t = *t - *t / 64 + d;
++                }
+             }
+         }
+         out
+@@ -150,8 +168,10 @@ impl MeshCmd {
+             // sample boundary flips between adjacent samples and false-alarms.
+             rel_pct: 10,
+             abs: 24,
+-            // edge-captured pads read +-1 count (52 +-1 over 4,000+ rounds on silicon)
+-            pad_floor: 6,
++            // edge-captured pads: absolute rule, no percentage. On silicon the bare
++            // PB1 pad read 52 +-1, drifting to 54 over 7 minutes (tracked); a
++            // fingertip read 56-302.
++            pad_floor: 3,
+             confirm: 2,
+             enroll: 32,
+             keystore: None,
+@@ -349,6 +369,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                 // the first single-pin line is timed by hardware edge capture (see the driver)
+                 if let Some(i) = self.lines.iter().position(|l| l.is_single()) {
+                     policy.floors[i] = self.pad_floor;
++                    policy.use_rel[i] = false;
+                 }
+                 let mut k = 0u32;
+                 while k < rounds {
+-- 
+2.54.0 (Apple Git-157)
+

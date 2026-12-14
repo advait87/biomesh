@@ -297,6 +297,13 @@ class Detector:
                  confirm: int = 2):
         self.n, self.enroll_rounds = n, enroll_rounds
         self.rel_tol, self.abs_tol, self.confirm = rel_tol, abs_tol, confirm
+        # per-line floor; edge-captured pads have no sampling step (see PAD_FLOOR)
+        self.floors = [abs_tol] * n
+        self.use_rel = [True] * n        # edge-captured pads: absolute floor only
+        # slow baseline tracker, 64x the running mean (EWMA alpha 1/64), clean
+        # rounds only: follows thermal drift, not a touch. Integer math mirrors
+        # the Xous `mesh` command exactly.
+        self.track: list[list[int]] | None = None
         self.samples = [[[], []] for _ in range(n)]     # [line][edge] -> delays
         self.baseline: list[list[float]] | None = None
         self.strikes = [0] * n
@@ -316,17 +323,22 @@ class Detector:
                                  for s in self.samples]
                 self.armed = True
             return []
+        if self.track is None:
+            self.track = [[int(b) * 64 for b in line] for line in self.baseline]
         findings = []
+        rel_pct = round(self.rel_tol * 100)
         for i in range(self.n):
             reason = None
-            d, base = r.delays[i], self.baseline[i][r.edges[i]]
+            e, d = r.edges[i], r.delays[i]
+            base = (self.track[i][e] + 32) // 64
+            slack = max(base * rel_pct // 100 if self.use_rel[i] else 0, self.floors[i])
             if (r.mismatch >> i) & 1:
                 reason = "static-mismatch"
             elif d >= 0x7FFFFFF:
                 reason = "no-edge"
-            elif d > base * (1 + self.rel_tol) and d - base > self.abs_tol:
+            elif d > base + slack:
                 reason = "slow-edge"
-            elif d < base * (1 - self.rel_tol) and base - d > self.abs_tol:
+            elif d + slack < base:
                 reason = "fast-edge"
             if reason:
                 self.strikes[i] += 1
@@ -334,6 +346,7 @@ class Detector:
                                  "strikes": self.strikes[i], "tamper": self.strikes[i] >= self.confirm})
             else:
                 self.strikes[i] = 0
+                self.track[i][e] = self.track[i][e] - self.track[i][e] // 64 + d
         return findings
 
 
@@ -349,6 +362,11 @@ def classify(findings: list[dict]) -> str:
 
 
 # ---------------------------------------------------------------- driver
+
+# Absolute rule for the pad timed by hardware edge capture: on silicon it read
+# 52 +-1 counts (drifting to 54 over 7 min, which the tracker follows), unlike
+# polled loops, which step ~21 counts.
+PAD_FLOOR = 3
 
 DEFAULT_PINS = [(0, 8), (1, 9), (2, 10), (3, 11)]
 # bare-board demo: two-pin loops plus one single-pin pad you can touch
@@ -375,6 +393,10 @@ class MeshSim:
                             *[1 << ln.sense_pin for ln in world_lines], settle_cycles, timeout_cycles,
                             next((1 << ln.drive_pin for ln in world_lines if ln.single), 0))
         self.det = Detector(n)
+        pad = next((i for i, ln in enumerate(world_lines) if ln.single), None)
+        if pad is not None:
+            self.det.floors[pad] = PAD_FLOOR
+            self.det.use_rel[pad] = False
         self.recording: list[tuple[int, int]] = []     # (cycle offset, value) for replay attacks
         self.outstanding = 0
         # Exactly one challenge in flight: its report is read back before the

@@ -1,0 +1,45 @@
+From dcd339e7a0575ab4165251162c7703af95131a80 Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Mon, 14 Dec 2026 13:09:44 +0530
+Subject: [PATCH 6/8] mesh watch: per-window min/max logging
+---
+ apps-dabao/dabao-console/src/cmds/mesh.rs | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+index 2a78995e5..7e155facd 100644
+--- a/apps-dabao/dabao-console/src/cmds/mesh.rs
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -303,6 +303,10 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                 let verbose = tokens.get(2) == Some(&"v");
+                 let mut hist: Vec<Vec<u32>> = vec![Vec::new(); self.lines.len()];
+                 let mut mm_rounds = 0u32;
++                // watch: min/max per line over each 50-round log window, so a
++                // disturbance between logged rounds still shows up in the log
++                let mut win_min: Vec<u32> = vec![u32::MAX; self.lines.len()];
++                let mut win_max: Vec<u32> = vec![0; self.lines.len()];
+                 let rounds: u32 =
+                     tokens.get(1).and_then(|t| t.parse().ok()).unwrap_or(if watch { u32::MAX } else { 50 });
+                 let mut mesh = match Mesh::new(&self.lines, self.settle, self.timeout) {
+@@ -364,8 +368,17 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                             mm_rounds += 1;
+                         }
+                     }
++                    for (i, d) in r.delays.iter().enumerate() {
++                        win_min[i] = win_min[i].min(*d);
++                        win_max[i] = win_max[i].max(*d);
++                    }
++                    if watch && k % 50 == 49 {
++                        log::info!("MESH window {}..{} min={:?} max={:?}", k - 49, k, win_min, win_max);
++                        win_min.iter_mut().for_each(|v| *v = u32::MAX);
++                        win_max.iter_mut().for_each(|v| *v = 0);
++                    }
+                     let interesting = if watch {
+-                        !findings.is_empty() || k % 50 == 0 || (policy.armed() && !was_armed)
++                        !findings.is_empty() || (policy.armed() && !was_armed)
+                     } else {
+                         verbose
+                     };
+-- 
+2.54.0 (Apple Git-157)
+

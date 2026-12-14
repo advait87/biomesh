@@ -6,11 +6,16 @@ running the same firmware.
 ## A. Bare board (works with nothing but the Dabao)
 
 ```
-mesh lines 1 2 3 4      # PB1..PB4 pads as single-pin lines
+mesh status             # tamper log from earlier runs persists in RRAM
 mesh seal
-mesh watch              # touch a pad: ZEROIZED
-mesh status             # tamper log persists across reset
+mesh watch 20000        # armed after ~32 rounds
 ```
+
+Then rest a **bare fingertip across the PB1 ring and the GND ring next to it**
+(pinout order `RUN · PB1 · GND`). Never touch `RUN`: it disturbs the chip and
+drops the USB console. Metal rings only; the printed labels and plastic tips do
+nothing. Expected: `suspect` then `TAMPER ... SlowEdge`, `ZEROIZED`.
+`mesh reboot` returns to boot1 if you need to reflash.
 
 ## B. Wire-loop mesh (the real thing)
 
