@@ -1,12 +1,13 @@
 # BIO Tamper Mesh
 
-**An active tamper mesh for the Baochip-1x, built from its open I/O co-processor.**
+**An active tamper mesh for the Baochip-1x, built from its open I/O co-processor, and a Rust SDK that puts any Xous app's keys behind it.**
 
 [![tests](https://github.com/advait87/biomesh/actions/workflows/tests.yml/badge.svg)](https://github.com/advait87/biomesh/actions/workflows/tests.yml)
 [![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![firmware: v1.0](https://img.shields.io/badge/firmware-v1.0-c9a24a)](https://github.com/advait87/biomesh/releases/tag/v1.0)
 
-**Video (3:30, opens with a live demo on a Dabao):** https://www.youtube.com/watch?v=ex_CTq7LG-4
+**Video (3:30, opens with a live demo on a Dabao):** https://www.youtube.com/watch?v=ex_CTq7LG-4 ·
+**Rust SDK:** [put your keys behind the mesh](#put-your-keys-behind-the-mesh-the-rust-sdk) ([guide](docs/SDK.md))
 
 <p align="center"><img src="docs/assets/live-demo.gif" width="560" alt="Live on a Dabao: a fingertip on the PB1 pad trips the guard and the secret in RRAM is zeroized"><br>
 <sub>Unedited footage of a Dabao: the guard armed itself at boot, a fingertip on PB1 + GND, TAMPER, ZEROIZED.</sub></p>
@@ -27,8 +28,8 @@ that sit directly on the GPIO pins and count time in 700 MHz fabric cycles.
   most of the loop (faster), a cut never arrives. Bare pads are timed by
   hardware edge capture: the pad itself clocks the BIO core's quantum, so the
   edge is timestamped to within a count, with no polling.
-- A Xous command (`mesh`) on the main CPU enrolls the fingerprint and runs a
-  **background guard thread, armed automatically at every boot while a secret
+- On the main CPU, a guard from the **Rust SDK** (below) enrolls the fingerprint
+  and runs as a **background thread, armed automatically at every boot while a secret
   is sealed** (the console stays free). On a confirmed anomaly, or if the BIO
   core goes silent, it **zeroizes a secret sealed in RRAM** (keystore
   app-key slot 200, owned by the separate keystore process) and records the
@@ -36,6 +37,61 @@ that sit directly on the GPIO pins and count time in 700 MHz fabric cycles.
 
 The whole BIO program is under 1 KB of C. The same binary runs on the chip and
 in [bio-sim](https://github.com/baochip/bio-sim) against the Baochip's own RTL.
+
+## Put your keys behind the mesh: the Rust SDK
+
+**The mesh is a library, not just a demo.** The detector and the background
+guard are part of xous-core's `bio-lib` (`bio_lib::c::mesh`), so any Xous app
+that holds a secret (a signer, an HSM, a password vault, a wallet) can protect
+it with the same code that runs in the video. Choose the lines, write three
+hooks, spawn the guard:
+
+```rust
+use bao1x_hal_service::trng::Trng;
+use bio_lib::c::mesh::*;
+
+// MyKeyStore: wherever your app keeps its secret
+struct MyHooks { trng: Option<Trng>, keys: Option<MyKeyStore> }
+
+impl GuardHooks for MyHooks {
+    // In the guard thread, after the boot delay: open your service connections.
+    fn start(&mut self) -> Result<(), String> {
+        let xns = xous_names::XousNames::new().map_err(|e| format!("{:?}", e))?;
+        self.trng = Some(Trng::new(&xns).map_err(|e| format!("{:?}", e))?);
+        self.keys = Some(MyKeyStore::new(&xns));
+        Ok(())
+    }
+    // A fresh TRNG word every round. An Err fails secure.
+    fn challenge(&mut self) -> Result<u32, String> {
+        self.trng.as_ref().unwrap().get_u32().map_err(|e| format!("{:?}", e))
+    }
+    // A confirmed tamper: wipe your own keys.
+    fn event(&mut self, ev: &GuardEvent) {
+        if let GuardEvent::Tamper { .. } = ev {
+            self.keys.as_ref().unwrap().wipe();
+        }
+    }
+}
+
+let mut cfg = GuardConfig::new(vec![MeshLine::single(1), MeshLine::pair(2, 3)]);
+cfg.start_delay_ms = 3000; // spawned at boot
+let guard = MeshGuard::spawn(cfg, MyHooks { trng: None, keys: None });
+```
+
+- **The SDK does the hard part:** it claims a BIO core and loads the mesh
+  program, sends a TRNG challenge every round, enrolls the timing fingerprint,
+  applies tolerances validated in co-simulation and on silicon, confirms on two
+  rounds, tracks thermal drift, fails secure when the BIO core goes silent or
+  the TRNG fails, and reports status for your UI (`guard.status()`).
+- **You write only what is yours:** where the secret lives and how to wipe it.
+- **Proven on silicon:** the `mesh` console command in the video is one user of
+  this API (its `VaultHooks` are about 60 lines), and release
+  [v1.0](https://github.com/advait87/biomesh/releases/tag/v1.0) is that build:
+  touch → verified zeroize → re-armed by itself at boot
+  ([log](docs/silicon/sdk-guard-touch-zeroize-rearm.txt)).
+- **Three layers:** `MeshGuard` for most apps, `Detector` if you run your own
+  probe loop, `Mesh` for raw per-round reports. Events, configuration and pins
+  to avoid are in **[docs/SDK.md](docs/SDK.md)**.
 
 ## Results on silicon (Dabao, bare board)
 
@@ -203,19 +259,6 @@ the BIO discharges the pad, checks it really went low, releases it, and times
 the internal pull-up recharging it. The first pad is timed by hardware edge
 capture (the core's quantum is clocked from that pin); further pads are polled,
 which is coarse on silicon. A bare Dabao needs no extra parts for these.
-
-## Use it in your app
-
-The detector and the background guard are a library in `bio-lib`, so any
-Xous app can put its own keys behind the mesh: pick the lines, implement
-three hooks (open connections, give a TRNG word per round, wipe on `Tamper`),
-and call `MeshGuard::spawn`. The `mesh` console command is one user of this
-API. Guide, events and configuration: [docs/SDK.md](docs/SDK.md).
-
-```rust
-let cfg = GuardConfig::new(vec![MeshLine::single(1), MeshLine::pair(2, 3)]);
-let guard = MeshGuard::spawn(cfg, MyHooks::default()); // GuardHooks: start / challenge / event
-```
 
 ## Repository
 
