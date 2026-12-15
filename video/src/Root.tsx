@@ -4,6 +4,7 @@ import {Architecture} from './scenes/Architecture';
 import {Challenge} from './scenes/Challenge';
 import {Problem, Title} from './scenes/Intro';
 import {Findings, Outro} from './scenes/Outro';
+import {LIVE_SECONDS, LiveDemo} from './scenes/LiveDemo';
 import {Detector, Matrix, Silicon} from './scenes/Results';
 import {Timing} from './scenes/Timing';
 import {FPS, H, W, sec} from './theme';
@@ -45,6 +46,8 @@ export const Root: React.FC = () => (
       height={H}
       defaultProps={{captions: true}}
     />
+    {/* phone footage (public/live.mp4, not in git); spliced in after Silicon */}
+    <Composition id="LiveDemo" component={LiveDemo} durationInFrames={sec(LIVE_SECONDS)} fps={FPS} width={W} height={H} />
     {SCENES.map(([S, d], i) => (
       <Composition key={i} id={`Scene${i + 1}`} component={S} durationInFrames={d} fps={FPS} width={W} height={H} defaultProps={{captions: true}} />
     ))}

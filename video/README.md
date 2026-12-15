@@ -18,3 +18,16 @@ Scenes (`src/Root.tsx`): title, the idea, architecture, static challenge,
 edge timing, decide, attack matrix, on silicon, findings, outro. Captions are
 the narration script; record a voice-over against the caption-free render, or
 keep captions on.
+
+## Live demo segment
+
+`LiveDemo` frames unedited phone footage of the board (`public/live.mp4`, not
+in git) with a banner and captions. The submitted video is the explainer with
+that segment spliced in after the silicon scene:
+
+```sh
+npx remotion render src/index.ts LiveDemo out/live-demo.mp4
+cd out && ffmpeg -i biomesh.mp4 -i live-demo.mp4 -filter_complex \
+  "[0:v]trim=0:148,setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS[b];[0:v]trim=148:174,setpts=PTS-STARTPTS[c];[a][b][c]concat=n=3:v=1:a=0[v]" \
+  -map "[v]" -c:v libx264 -crf 20 -pix_fmt yuv420p biomesh-final.mp4
+```
