@@ -163,7 +163,7 @@ export const Silicon: React.FC<{captions: boolean}> = ({captions}) => {
       showCaptions={captions}
       cues={[
         {at: 0, text: 'On a Dabao, the same BIO program runs under Xous. A bare board has no wires to cut, but its pads can be mesh lines.'},
-        {at: sec(5.5), text: 'The BIO discharges the PB1 pad and releases it. The pad’s own rising edge clocks the core, so the edge is timestamped to the cycle.'},
+        {at: sec(5.5), text: 'The BIO discharges the PB1 pad and releases it. The pad’s own rising edge clocks the core, so the edge is timestamped to within one count.'},
         {at: sec(11), text: 'With a secret sealed, a guard arms itself at every boot and leaves the console free. Untouched, the pad reads 52 counts, round after round.'},
         {at: sec(15.5), text: 'A fingertip across PB1 and ground: suspect, tamper, zeroized.'},
         {at: sec(20.5), text: 'Resealed and rebooted, it re-armed on its own, then ran 1.8 million rounds overnight with no false alarm.'},

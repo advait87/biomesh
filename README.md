@@ -17,7 +17,7 @@ that sit directly on the GPIO pins and count time in 700 MHz fabric cycles.
   scope probe or finger *adds* capacitance (slower), a bypass jumper *removes*
   most of the loop (faster), a cut never arrives. Bare pads are timed by
   hardware edge capture: the pad itself clocks the BIO core's quantum, so the
-  edge is timestamped to the cycle with no polling.
+  edge is timestamped to within a count, with no polling.
 - A Xous command (`mesh`) on the main CPU enrolls the fingerprint and runs a
   **background guard thread, armed automatically at every boot while a secret
   is sealed** (the console stays free). On a confirmed anomaly, or if the BIO
@@ -48,13 +48,13 @@ reflash + reboot, mesh status  vault EMPTY | tamper events 1 (last: line 0 reaso
 **Guarded from boot, then left overnight**
 ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)): no command
 was typed to arm it. With the vault sealed, the guard armed itself ~3 s after
-boot, ran 33,373 clean rounds, and zeroized on a fingertip. After a reseal and
+boot, ran 33,371 clean rounds, and zeroized on a fingertip. After a reseal and
 reboot it re-armed on its own and then ran unattended for 10 h 23 min, until
 the board was unplugged:
 
 ```
-(boot, vault sealed)           MESH guard armed at round 31 baseline=[[52, 52]]
-  ...33,373 clean rounds...    MESH 33402 d=56r suspect [(0, SlowEdge)]
+(boot, vault sealed) status   guard RUNNING (armed) round 417, armed at boot, baseline=[[51, 51]]
+  ...33,371 clean rounds...    MESH 33402 d=56r suspect [(0, SlowEdge)]
   (fingertip on PB1 + GND)     MESH 33403 d=56r TAMPER line=0 reason=SlowEdge
                                MESH ZEROIZED vault EMPTY | tamper events 2
 mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
@@ -64,10 +64,10 @@ mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
 
 | PB1 pad | rounds | BIO `x31` counts, release → rising edge |
 |---|---|---|
-| untouched, short runs | 280 | 51 – 53 ([log](docs/silicon/scan3-untouched-a.txt)) |
-| untouched, 7 min watch | 20,000 | 52 – 54 (slow thermal drift, no alarm) ([log](docs/silicon/watch-clean-20000.txt)) |
+| untouched, short scans | 80 | 52 ([log a](docs/silicon/scan3-untouched-a.txt), [log b](docs/silicon/scan3-untouched-b.txt)) |
+| untouched, 7 min watch, earlier build (6-count pad band) | 20,000 | 52 – 54, slow thermal drift; 4 brief spikes to 56 – 58 that build did not flag ([log](docs/silicon/watch-clean-20000.txt)) |
 | untouched, final firmware, 10 min watch | 30,000 | 51 – 53, no alarm, vault still sealed ([log](docs/silicon/watch-clean-30000-final.txt)) |
-| untouched, guard armed at boot, overnight (10 h 23 min) | 1,869,000 | 51 – 54, 0 suspects; one 55 at 09:35 was a hand reaching past the board, still under the alarm ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)) |
+| untouched, guard armed at boot, overnight (10 h 23 min) | 1,869,000 | 51 – 54, 0 suspects; one 55 at 09:35 was my hand at the board on waking, still under the alarm ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)) |
 | unplugged and replugged, vault sealed | — | guard re-armed by itself 3 s after boot ([log](docs/silicon/replug-rearm-and-staple-attempts.txt)) |
 | SDK build (guard via the `bio-lib` API), touch then reseal + replug | 12,786 armed | 51 – 52 untouched; fingertip 58, 60 → verified ZEROIZED; re-armed itself at boot ([log](docs/silicon/sdk-guard-touch-zeroize-rearm.txt)) |
 | fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 ([log](docs/silicon/scan3-touch-PB1.txt)) |
@@ -83,8 +83,8 @@ mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
   pad rises late. The detector rule for edge-captured pads is absolute: more
   than 3 counts above a slowly tracked baseline, two rounds in a row.
 
-The wired-loop mesh is shown in simulation below and live on the demo call
-([rig](docs/DEMO-RIG.md)).
+The wired-loop mesh is shown in simulation below; the live demo-call plan is
+in [docs/DEMO-RIG.md](docs/DEMO-RIG.md).
 
 ## Results in simulation (BIO RTL co-simulation)
 
@@ -254,13 +254,13 @@ tools/dabao_run.sh "mesh scan 200" "mesh done"          # send one command, prin
 
 ```
 mesh                  # help
-mesh scan 200         # timing summary for the PB1 pad (or your lines), no policy
+mesh scan 200         # timing summary for the PB1 pad (or your lines), no policy (`mesh disarm` first if the guard runs)
 mesh seal             # 32 fresh random bytes (TRNG-seeded) into RRAM app-key slot 200;
                       # from now on every boot arms the guard ~3 s in
 mesh arm              # guard in the background; fingertip on PB1+GND -> ZEROIZED
 mesh status           # vault state, persistent tamper log (slot 201), guard state
 mesh disarm           # stop the guard (needed before scan/watch, which use the same BIO core)
-mesh watch            # foreground watch ~6000 rounds, printing every round's verdict
+mesh watch            # foreground watch ~6000 rounds: prints anomalies and a min/max line every 50 rounds
 mesh lines 1 0:8 3:9  # PB1 pad (edge capture) + two wire loops (drive:sense, BIO pin numbers)
 mesh tol 10 24 3      # loop band %, loop floor, pad floor (counts)
 mesh reboot           # back to boot1 for reflashing, no button needed

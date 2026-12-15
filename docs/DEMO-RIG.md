@@ -12,8 +12,9 @@ mesh arm                # armed after ~32 rounds, console stays free
 ```
 
 To show boot arming: `mesh seal`, unplug/replug (or `mesh reboot`, then `boot`),
-`mesh status` → `guard RUNNING (armed) ..., armed at boot`. For a per-round
-printout instead, `mesh disarm` then `mesh watch 20000`.
+`mesh status` → `guard RUNNING (armed) ..., armed at boot`. For a foreground
+printout instead (anomalies plus a min/max line every 50 rounds), `mesh disarm`
+then `mesh watch 20000`.
 
 Then rest a **bare fingertip across the PB1 ring and the GND ring next to it**
 (pinout order `RUN · PB1 · GND`). Never touch `RUN`: it disturbs the chip and
