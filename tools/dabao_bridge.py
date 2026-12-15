@@ -4,7 +4,7 @@
     tools/dabao_bridge.py [--log console.log] [--cmd console.cmd]
 
 Opening and closing the USB serial port for every command (what a one-shot
-client does) wedged the Xous USB console on our board twice. This keeps a
+client does) wedged the Xous USB console on our board. This keeps a
 single session: everything the board prints is appended to the log file, and
 each line written to the command FIFO is sent to the console. It reconnects
 when the board reboots or re-enumerates.

@@ -17,8 +17,8 @@ const CARDS = [
     b: 'The cycle counter, scheduled pin edges and monitors all stopped during every FIFO access. Fixed; the patch is in the repo.',
   },
   {
-    t: 'Pin reads cost ~2x more on silicon',
-    b: 'About 21 x31 counts per read vs ~12 in bio-sim, too coarse for a bare pad. So pads are timed by hardware edge capture instead.',
+    t: 'Polling is too coarse for a bare pad',
+    b: 'A bare pad recharges faster than a polling loop can resolve on silicon. So pads are timed by hardware edge capture: the pad’s own edge clocks the BIO.',
   },
 ];
 
@@ -32,7 +32,7 @@ export const Findings: React.FC<{captions: boolean}> = ({captions}) => {
         {at: 0, text: 'Along the way: a BIO erratum that bites ordinary C code,'},
         {at: sec(4.5), text: 'a FIFO bank that is one shared queue,'},
         {at: sec(8.5), text: 'a bio-sim bug that froze pin stimulus during register access, now fixed,'},
-        {at: sec(13), text: 'and pin reads on silicon that are twice as slow as in simulation, which is why pads use their own edge as the BIO clock. All documented.'},
+        {at: sec(13), text: 'and polling that is too coarse for a bare pad on silicon, which is why pads use their own edge as the BIO clock. All documented.'},
       ]}
     >
       <div style={{position: 'absolute', left: 120, right: 120, top: 150, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 36}}>

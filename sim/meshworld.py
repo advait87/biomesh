@@ -365,7 +365,7 @@ def classify(findings: list[dict]) -> str:
 
 # Absolute rule for the pad timed by hardware edge capture: on silicon it read
 # 52 +-1 counts (drifting to 54 over 7 min, which the tracker follows), unlike
-# polled loops, which step ~21 counts.
+# polled loops, which are sampled in coarse steps.
 PAD_FLOOR = 3
 
 DEFAULT_PINS = [(0, 8), (1, 9), (2, 10), (3, 11)]

@@ -18,8 +18,7 @@ then `mesh watch 20000`.
 
 Then rest a **bare fingertip across the PB1 ring and the GND ring next to it**
 (pinout order `RUN · PB1 · GND`). Never touch `RUN`: it disturbs the chip and
-drops the USB console. Metal rings only; the printed labels and plastic tips do
-nothing. Expected: `suspect` then `TAMPER ... SlowEdge`, `ZEROIZED`.
+drops the USB console. Expected: `suspect` then `TAMPER ... SlowEdge`, `ZEROIZED`.
 `mesh reboot` returns to boot1 if you need to reflash.
 
 ## B. Wire-loop mesh (the real thing)

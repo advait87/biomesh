@@ -72,12 +72,11 @@ mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
 | SDK build (guard via the `bio-lib` API), touch then reseal + replug | 12,786 armed | 51 – 52 untouched; fingertip 58, 60 → verified ZEROIZED; re-armed itself at boot ([log](docs/silicon/sdk-guard-touch-zeroize-rearm.txt)) |
 | fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 ([log](docs/silicon/scan3-touch-PB1.txt)) |
 | fingertip edge on PB1 + GND (the zeroize run) | — | 56 – 57 |
-| plastic stylus tip / printed label only | — | no change (insulators) |
 
 - **The secret survives what it should and not what it shouldn't:** it stayed
-  sealed across a crash, a power cycle and a reflash, and the tamper log
-  survived a reflash. Both live in RRAM app-key slots behind the keystore
-  process.
+  sealed across reboots and unplug/replug (the guard re-armed each time), and
+  the tamper log survived reflashing (its event count carried across the v1.0
+  flash). Both live in RRAM app-key slots behind the keystore process.
 - **What a "touch" is here:** skin bridging PB1 to the GND pad next to it leaks
   current against the weak pull-up (resistive) and adds capacitance, so the
   pad rises late. The detector rule for edge-captured pads is absolute: more
@@ -115,8 +114,8 @@ to different levels (half of them), hence its longer tail.
 
 Why 24 cycles: polled loop lines are sampled in steps, and an edge sitting on
 a step boundary reads one step early or late from round to round. A floor
-tighter than one step false-alarms (we measured it: 11 alarms per 12,000
-rounds at 16 cycles), so the floor sits just above a step. That is what limits
+tighter than one step would flag an edge that merely moved to the next
+sample, so the floor sits just above a step. That is what limits
 the +5 pF loop probe; pads with edge capture have no such step.
 
 Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
@@ -128,8 +127,7 @@ Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
   as a register (`x21`), has a free-running 700 MHz counter (`x31`), and can
   take its clock from a pin, so a pad's own edge can wake the core and be
   timestamped. On a closed microcontroller you would be guessing at the input
-  path; here you can read it in the RTL, simulate it, and compare with silicon
-  (we did, and found pin reads ~2x slower on silicon than in bio-sim; below).
+  path; here you can read it in the RTL, simulate it, and compare with silicon.
 - **Fresh challenges are seeded by the on-chip TRNG** (Xous's Dabao TRNG
   client is a ChaCha8 CSPRNG reseeded from the kernel TRNG every 128 calls),
   and the secret lives in
@@ -283,14 +281,14 @@ mesh reboot           # back to boot1 for reflashing, no button needed
   false alarms). Fixed in the patch, along with driven-mode `evt` streaming,
   `fifo_write`, absolute-time `inject_at`, cycle-accurate `ran` replies and a
   Homebrew build fix.
-- **On silicon a BIO pin read costs ~21 `x31` counts**, about twice what
-  bio-sim shows. A bare pad recharges faster than that polling step, so
-  polled pads read a flat number no matter what touched them. The fix was the
-  trick dabao's captouch uses: clock the core's quantum from the pad and
-  `wait_quantum()` on its rising edge, then read `x31`. Exact, and no polling.
-- **Pads sit next to `RUN`.** A fingertip or a 3.5 mm plug on PB1 also touched
-  `RUN`, which disturbed the chip (USB console garbage, then the board dropped
-  off USB). Touch the PB1 and GND rings, never `RUN`.
+- **Polling is too coarse for a bare pad on silicon.** A bare pad recharges
+  faster than a polling loop can resolve, so polled pad timings came out in
+  coarse steps. The fix was the trick dabao's captouch uses: clock the core's
+  quantum from the pad and `wait_quantum()` on its rising edge, then read
+  `x31`. No polling, and the reading is stable to about one count.
+- **Pads sit next to `RUN`.** A fingertip on PB1 can also touch `RUN`, which
+  disturbs the chip and drops it off USB. Touch the PB1 and GND rings, never
+  `RUN`.
 - **The Dabao USB console stalled after bursts of output followed by input**
   (the echo stops mid-word). Our commands now print summaries instead of a line
   per round, and `tools/dabao_bridge.py` keeps one serial session open instead
