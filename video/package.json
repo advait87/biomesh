@@ -1,0 +1,17 @@
+{
+  "name": "biomesh-video",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts BioMesh out/biomesh.mp4",
+    "still": "remotion still src/index.ts BioMesh out/still.png"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.550",
+    "@types/react": "^19.3.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.550",
+    "typescript": "^7.0.2"
+  }
+}
