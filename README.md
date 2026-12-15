@@ -2,6 +2,8 @@
 
 **An active tamper mesh for the Baochip-1x, built from its open I/O co-processor.**
 
+**Video (3:30, opens with a live demo on a Dabao):** https://www.youtube.com/watch?v=ex_CTq7LG-4
+
 Secure elements and HSMs wrap their keys in an *active mesh*: wires that are
 constantly probed, so cutting, shorting or probing them wipes the keys. The
 Baochip-1x has one on the die. This project extends that idea **off the die**,
