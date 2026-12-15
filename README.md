@@ -301,42 +301,29 @@ mesh reboot           # back to boot1 for reflashing, no button needed
 
 ## Limits
 
-- The physical model is first-order RC with Gaussian edge jitter. Real
-  boards add crosstalk, temperature drift and supply noise. On silicon the
-  bare pad drifted 2 counts in 7 minutes; the baseline tracker (1/64 EWMA on
-  clean rounds) follows that. The flip side: a capacitive creep slower than
-  the tracker would be absorbed, not flagged. A production design would bound
-  total drift from enrollment.
-- On silicon the touch margin on a bare pad is small for a light touch (56–57
-  vs a 52–54 baseline; the alarm threshold is tracked baseline + 3, and the
-  overnight soak never read above 54 untouched). A real deployment puts a
-  guard trace or enclosure foil on the pad, which is what the loop mesh and
-  the demo rig do.
-- The guard also caught hands working near the pad: it zeroized while a staple
-  was being fitted into PB2/PB3 next to it. That is the intended behaviour for
-  a tamper mesh, and the reason to reseal after any handling.
-- The wired loop mesh is validated in co-simulation; on silicon only the bare
-  pad has run cleanly. A staple through PB2/PB3 (no headers, no solder) made
-  only intermittent contact: the scan read it as an open loop on ~half the
-  rounds, which is what the static check should do with a loose wire.
-  A soldered loop is the next silicon test.
-- A bridge is modelled as wired-AND; a real short between two push-pull
-  drivers is a contention level that may read either way, which the random
-  challenge still catches on the rounds where the two lines disagree.
-- Detection latency is bounded by the round rate. The guard paces rounds at
-  20 ms (two strikes = ~40 ms); the BIO itself needs ~5 µs per round.
-- The guard arms ~3 s after boot, once Xous services are up. An attacker who
-  can power-cycle the board gets that window on every boot.
-- The on-die mesh status is not yet read from Xous (its CSR is only touched
-  in boot code today).
-- The Dabao's USB console stalled after bursts of output. We worked around it
-  (quiet logging, scan summaries, one persistent session via
-  `tools/dabao_bridge.py`) rather than root-causing it in the Xous USB stack.
-- `mesh watch` (foreground, per-round printout) still has its own probe loop
-  next to the guard's; it shares the detector and the tamper response but
-  should become a foreground `MeshGuard`.
-- The Python detector (simulation) and the Rust one (silicon) are kept in step
-  by hand and differ in two details: Python enrolls over 16 rounds and counts
-  timeouts as samples; Rust enrolls over 32 and skips them. Shared recorded
-  test vectors run by both are the systematic fix.
+### Larger issues
 
+- **The wired loop mesh has not run cleanly on silicon yet.** It is validated
+  in co-simulation against the BIO RTL; on the board only the bare pad has. A
+  staple through PB2/PB3 (no headers, no solder) made intermittent contact,
+  which the static check reported as an open loop. A soldered loop is next.
+- **Detection margins on a bare pad are thin.** A light touch reads 56–57
+  against a 52–54 baseline (alarm at tracked baseline + 3), and the drift
+  tracker that absorbs thermal drift would also absorb a capacitive creep
+  slower than itself. A real deployment puts a guard trace or enclosure foil
+  on the pad and bounds total drift from enrollment.
+- **The first ~3 s after boot are unguarded.** The guard arms once Xous
+  services are up, so an attacker who can power-cycle the board gets that
+  window on every boot.
+- **The simulation and silicon detectors are kept in step by hand.** Python
+  enrolls over 16 rounds and counts timeouts as samples; Rust enrolls over 32
+  and skips them. Shared recorded test vectors run by both are the fix.
+
+### Small issues
+
+- **The Dabao's USB console stalls after bursts of output.** We worked around
+  it (quiet logging, scan summaries, one persistent session via
+  `tools/dabao_bridge.py`) instead of root-causing it in the Xous USB stack.
+- **`mesh watch` keeps its own probe loop** next to the guard's. It shares the
+  detector and the tamper response but should become a foreground
+  `MeshGuard`.
