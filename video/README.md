@@ -10,14 +10,12 @@ every time.
 npm install
 npm run studio      # live preview, scrub the timeline
 npm run render      # out/biomesh.mp4 (1920x1080, 30 fps, captions on)
-npx remotion render src/index.ts BioMesh out/clean.mp4 --props='{"captions":false}'   # no captions, for voice-over
 npx remotion render src/index.ts Scene8 out/silicon.mp4                              # one scene
 ```
 
 Scenes (`src/Root.tsx`): title, the idea, architecture, static challenge,
 edge timing, decide, attack matrix, on silicon, findings, outro. Captions are
-the narration script; record a voice-over against the caption-free render, or
-keep captions on.
+on by default (`--props='{"captions":false}'` turns them off).
 
 ## Live demo segment
 

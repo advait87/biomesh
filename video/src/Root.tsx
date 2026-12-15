@@ -11,7 +11,7 @@ import {FPS, H, W, sec} from './theme';
 
 type Props = {captions: boolean};
 
-// Scene order and lengths. Narration cues live inside each scene.
+// Scene order and lengths. Caption cues live inside each scene.
 const SCENES: [React.FC<Props>, number][] = [
   [Title, sec(6)],
   [Problem, sec(16)],
