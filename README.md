@@ -69,6 +69,7 @@ mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
 | untouched, final firmware, 10 min watch | 30,000 | 51 – 53, no alarm, vault still sealed ([log](docs/silicon/watch-clean-30000-final.txt)) |
 | untouched, guard armed at boot, overnight (10 h 23 min) | 1,869,000 | 51 – 54, 0 suspects; one 55 at 09:35 was a hand reaching past the board, still under the alarm ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)) |
 | unplugged and replugged, vault sealed | — | guard re-armed by itself 3 s after boot ([log](docs/silicon/replug-rearm-and-staple-attempts.txt)) |
+| SDK build (guard via the `bio-lib` API), touch then reseal + replug | 12,786 armed | 51 – 52 untouched; fingertip 58, 60 → verified ZEROIZED; re-armed itself at boot ([log](docs/silicon/sdk-guard-touch-zeroize-rearm.txt)) |
 | fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 |
 | fingertip edge on PB1 + GND (the zeroize run) | — | 56 – 57 |
 | plastic stylus tip / printed label only | — | no change (insulators) |

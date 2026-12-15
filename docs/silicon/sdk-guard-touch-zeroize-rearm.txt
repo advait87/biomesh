@@ -1,0 +1,83 @@
+
+[bridge 03:05:29] connected /dev/cu.usbmodemWKMTW73
+
+[bridge 03:05:32] send: mesh status
+mesh status[console] mesh status
+vault EMPTY | tamper events 3 (last: line 0 reason 3 round 6934)
+guard STOPPED (idle: vault empty at boot) round 0, armed at boot
+
+[console] 
+
+
+[bridge 03:05:33] send: mesh seal
+mesh seal[console] mesh seal
+sealed a fresh TRNG secret into RRAM slot 200
+vault SEALED fp=8d06e94c | tamper events 3 (last: line 0 reason 3 round 6934)
+`mesh arm` to guard it now; it is guarded from every boot while sealed
+
+[console] 
+
+
+[bridge 03:05:33] send: mesh arm
+mesh arm[console] mesh arm
+guard started on [MeshLine { drive: 1, sense: 1 }]; it enrolls for ~1 s, then `mesh status` shows it armed
+
+[console] 
+INFO:dabao_console::cmds::mesh: MESH guard start lines=[MeshLine { drive: 1, sense: 1 }] tol=10%/24 pad=3 | vault SEALED fp=8d06e94c | tamper events 3 (last: line 0 reason 3 round 6934) (apps-dabao/dabao-console/src/cmds/mesh.rs:191)
+
+INFO:dabao_console::cmds::mesh: MESH guard armed at round 31 baseline=[[51, 51]] (apps-dabao/dabao-console/src/cmds/mesh.rs:201)
+
+[bridge 03:05:37] send: mesh status
+mesh status[console] mesh status
+vault SEALED fp=8d06e94c | tamper events 3 (last: line 0 reason 3 round 6934)
+guard RUNNING (armed) round 183
+  baseline=[[51, 51]] | armed 152 rounds: min=[51] max=[51] | suspects 0
+
+[console] 
+
+INFO:dabao_console::cmds::mesh: MESH guard round 3000 window min=[51] max=[52] tracked=[52] (apps-dabao/dabao-console/src/cmds/mesh.rs:208)
+INFO:dabao_console::cmds::mesh: MESH guard round 6000 window min=[51] max=[52] tracked=[52] (apps-dabao/dabao-console/src/cmds/mesh.rs:208)
+INFO:dabao_console::cmds::mesh: MESH guard round 9000 window min=[51] max=[52] tracked=[52] (apps-dabao/dabao-console/src/cmds/mesh.rs:208)
+INFO:dabao_console::cmds::mesh: MESH guard round 12000 window min=[52] max=[52] tracked=[52] (apps-dabao/dabao-console/src/cmds/mesh.rs:208)
+INFO:dabao_console::cmds::mesh: MESH 12815 seq=15 mm=000 d=58r suspect [(0, SlowEdge)] (apps-dabao/dabao-console/src/cmds/mesh.rs:205)
+INFO:dabao_console::cmds::mesh: MESH 12816 seq=16 mm=000 d=60r TAMPER line=0 reason=SlowEdge (apps-dabao/dabao-console/src/cmds/mesh.rs:212)
+INFO:dabao_console::cmds::mesh: MESH ZEROIZED vault EMPTY | tamper events 4 (last: line 0 reason 3 round 12816) (apps-dabao/dabao-console/src/cmds/mesh.rs:105)
+INFO:dabao_console::cmds::mesh: MESH guard stopped after 12816 rounds: TAMPER line=0 reason=SlowEdge at round 12816 (apps-dabao/dabao-console/src/cmds/mesh.rs:221)
+
+[bridge 03:10:01] send: mesh status
+mesh status[console] mesh status
+vault EMPTY | tamper events 4 (last: line 0 reason 3 round 12816)
+guard STOPPED (TAMPER line=0 reason=SlowEdge at round 12816) round 12817
+  baseline=[[51, 51]] | armed 12786 rounds: min=[51] max=[60] | suspects 1
+
+[console] 
+
+
+[bridge 03:10:07] send: mesh seal
+mesh 
+[bridge 03:10:19] send: mesh reboot
+
+[bridge 03:10:38] send: boot
+
+[bridge 03:11:08] send: mesh status
+
+[bridge 03:12:03] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 03:12:09] connected /dev/cu.usbmodemWKMTW71
+
+[bridge 03:12:16] send: boot
+
+[bridge 03:12:16] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 03:12:18] connected /dev/cu.usbmodemWKMTW73
+INFO:dabao_console::cmds::mesh: MESH guard start (boot) lines=[MeshLine { drive: 1, sense: 1 }] tol=10%/24 pad=3 | vault SEALED fp=c66c81c9 | tamper events 4 (last: line 0 reason 3 round 12816) (apps-dabao/dabao-console/src/cmds/mesh.rs:191)
+INFO:dabao_console::cmds::mesh: MESH guard armed at round 31 baseline=[[52, 52]] (apps-dabao/dabao-console/src/cmds/mesh.rs:201)
+
+[bridge 03:12:24] send: mesh status
+mesh status[console] mesh status
+vault SEALED fp=c66c81c9 | tamper events 4 (last: line 0 reason 3 round 12816)
+guard RUNNING (armed) round 215, armed at boot
+  baseline=[[52, 52]] | armed 184 rounds: min=[52] max=[52] | suspects 0
+
+[console] 
+
