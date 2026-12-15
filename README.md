@@ -299,7 +299,7 @@ mesh reboot           # back to boot1 for reflashing, no button needed
   cross-compile itself is fine, so `tools/bio-build.sh` runs the same two
   steps as `build.zig` directly.
 
-## Limits (honest)
+## Limits
 
 - The physical model is first-order RC with Gaussian edge jitter. Real
   boards add crosstalk, temperature drift and supply noise. On silicon the
