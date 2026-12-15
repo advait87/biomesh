@@ -2,7 +2,14 @@
 
 **An active tamper mesh for the Baochip-1x, built from its open I/O co-processor.**
 
+[![tests](https://github.com/advait87/biomesh/actions/workflows/tests.yml/badge.svg)](https://github.com/advait87/biomesh/actions/workflows/tests.yml)
+[![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![firmware: v1.0](https://img.shields.io/badge/firmware-v1.0-c9a24a)](https://github.com/advait87/biomesh/releases/tag/v1.0)
+
 **Video (3:30, opens with a live demo on a Dabao):** https://www.youtube.com/watch?v=ex_CTq7LG-4
+
+<p align="center"><img src="docs/assets/live-demo.gif" width="560" alt="Live on a Dabao: a fingertip on the PB1 pad trips the guard and the secret in RRAM is zeroized"><br>
+<sub>Unedited footage of a Dabao: the guard armed itself at boot, a fingertip on PB1 + GND, TAMPER, ZEROIZED.</sub></p>
 
 Secure elements and HSMs wrap their keys in an *active mesh*: wires that are
 constantly probed, so cutting, shorting or probing them wipes the keys. The
@@ -123,6 +130,41 @@ the +5 pF loop probe; pads with edge capture have no such step.
 Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
 [`docs/attack-matrix.json`](docs/attack-matrix.json).
 
+## Threat model
+
+The attacker holds the device, wants the secret, and has to get through the
+mesh: wires routed over the parts or through the enclosure, or pads and foil
+on a spare pin.
+
+| attack | what the mesh sees | shown |
+|---|---|---|
+| cut a wire | the far end floats to its pull-up: static mismatch, missing edge | sim 20/20 |
+| short to GND / 3V3, bridge two wires | static mismatch on rounds where the challenge disagrees | sim 20/20 |
+| solder a jumper around a section, then cut (bypass) | less loop capacitance: the edge arrives early | sim 20/20 |
+| clip a probe on a wire, touch a pad | more capacitance (and leakage): the edge arrives late | sim 20/20 at +15 pF, 13/20 at +5 pF; fingertip on silicon |
+| cut, then feed back a recorded or predicted signal | a fresh CSPRNG word every round: a recording is wrong on about half the bits, and there is no seed to recover | sim 20/20 |
+| hold a pad low, stop the BIO core | no report from the core is itself a tamper | code path |
+| make the TRNG fail | the guard wipes rather than probe with a predictable word | code path |
+
+**Why a fresh challenge and edge timing, not just a tripwire.** A wire that
+carries a pseudo-random bit stream catches a cut, but a linear generator can
+be predicted from a few dozen observed bits, and a jumper across the wire or
+a probe on it leaves every bit correct. Here every round takes a new word
+from the TRNG-seeded CSPRNG, and every edge is timed, so a bypass or a probe
+shows up even when the logic levels are right.
+
+**Not covered:**
+- **Timing changes made while the board is unpowered.** The fingerprint is
+  enrolled at every boot, so a bypass jumper or a probe added with the power
+  off is learned as the new normal. Static faults (cut, short, bridge) still
+  show as mismatches once the guard arms (by the code; not yet tested on
+  silicon). The fix is to store the fingerprint with the sealed secret and
+  compare at boot; production meshes also stay powered from a battery.
+- The ~3 s after boot before the guard arms, and anything that happens
+  entirely between two rounds (20 ms apart) and leaves the wire exactly as it
+  was. The BIO needs ~5 µs per round; the 20 ms pace is a host-side choice.
+- Attacks that never touch the mesh, such as through USB or the firmware.
+
 ## Why this chip
 
 - **The BIO is open RTL that lives on the pins.** Each core reads the pads
@@ -189,6 +231,7 @@ let guard = MeshGuard::spawn(cfg, MyHooks::default()); // GuardHooks: start / ch
 | `tools/flash.sh` | flashes the three `.uf2` onto a Dabao in boot1 and boots it |
 | `tools/dabao_bridge.py`, `tools/dabao_run.sh` | one persistent console session; send a command, print its output |
 | `docs/SDK.md` | using the mesh guard from your own Xous app |
+| `tests/` | unit tests for the detector rules and the wire model (run in CI) |
 | `docs/silicon/` | console logs from the runs on the Dabao |
 | `video/` | the explainer video as code (Remotion: React + SVG, rendered headless) |
 | `patches/bio-sim-driven-cosim.patch` | bio-sim improvements needed for co-simulation (below) |
@@ -201,6 +244,12 @@ and reusable guard API (`libs/bio-lib/src/c/mesh/`, readable copy in
 console command built on it (`xous/dabao-console/mesh.rs`).
 
 ## Reproduce
+
+### Tests (no board, no simulator)
+
+```sh
+python3 -m unittest discover -s tests -v    # detector rules + wire model, 16 tests, runs in CI
+```
 
 ### Simulation (no board needed)
 
