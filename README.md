@@ -173,6 +173,7 @@ which is coarse on silicon. A bare Dabao needs no extra parts for these.
 | `tools/flash.sh` | flashes the three `.uf2` onto a Dabao in boot1 and boots it |
 | `tools/dabao_bridge.py`, `tools/dabao_run.sh` | one persistent console session; send a command, print its output |
 | `docs/silicon/` | console logs from the runs on the Dabao |
+| `video/` | the explainer video as code (Remotion: React + SVG, rendered headless) |
 | `patches/bio-sim-driven-cosim.patch` | bio-sim improvements needed for co-simulation (below) |
 | `firmware/SHA256SUMS` | hashes of the mesh-enabled Dabao image |
 
