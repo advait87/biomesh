@@ -1,7 +1,7 @@
 From e0a46d35d2719739f1c38ad36d40ea714b0a65b3 Mon Sep 17 00:00:00 2001
 From: Advait <advaitandhale87@gmail.com>
 Date: Mon, 14 Dec 2026 15:38:51 +0530
-Subject: [PATCH 8/9] mesh: absolute rule for edge-captured pads (3 counts) +
+Subject: [PATCH 08/10] mesh: absolute rule for edge-captured pads (3 counts) +
  slow EWMA baseline tracking
 
 ---

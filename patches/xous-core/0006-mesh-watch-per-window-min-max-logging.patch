@@ -1,7 +1,7 @@
 From 7841e2d7203cf92e78ac372c025a2975e48d2156 Mon Sep 17 00:00:00 2001
 From: Advait <advaitandhale87@gmail.com>
 Date: Mon, 14 Dec 2026 13:09:44 +0530
-Subject: [PATCH 6/9] mesh watch: per-window min/max logging
+Subject: [PATCH 06/10] mesh watch: per-window min/max logging
 
 ---
  apps-dabao/dabao-console/src/cmds/mesh.rs | 15 ++++++++++++++-

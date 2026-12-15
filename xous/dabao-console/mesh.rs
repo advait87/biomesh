@@ -11,13 +11,15 @@
 //! guard starts by itself a few seconds after Xous comes up whenever slot 200
 //! holds a secret.
 //!
-//! The policy mirrors `biomesh/sim/meshworld.py::Detector` so the same logic
-//! is exercised against the BIO RTL co-simulation.
+//! The detector and the guard thread live in `bio_lib::c::mesh` (`Detector`,
+//! `MeshGuard`, `GuardHooks`), so any Xous app can guard its own secrets the
+//! same way; this command is one user of that API (`VaultHooks` below).
 use core::fmt::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
-use bio_lib::c::mesh::{DELAY_TIMEOUT, FCLK_HZ, Mesh, MeshLine, MeshReport};
+use bio_lib::c::mesh::{
+    DELAY_TIMEOUT, Detector, FCLK_HZ, GuardConfig, GuardEvent, GuardHooks, Mesh, MeshGuard, MeshLine,
+    MeshReport, Reason,
+};
 
 use crate::{CommonEnv, ShellCmdApi};
 
@@ -25,15 +27,9 @@ const VAULT_SLOT: usize = 200;
 const LOG_SLOT: usize = 201;
 const LOG_MAGIC: u32 = 0x4D45_5348; // "MESH"
 
-const DEFAULT_SETTLE: u32 = 1200; // ~1.7 us
 /// `watch` with no count runs ~2-3 minutes; the console reads no input while it
 /// runs, so an endless default would need a RESET to get the prompt back.
 const WATCH_DEFAULT_ROUNDS: u32 = 6000;
-const DEFAULT_TIMEOUT: u32 = 20_000; // ~29 us
-/// bare-board default: the PB1 pad (BIO pin 1), timed by hardware edge capture.
-/// Add loops with `mesh lines 1 0:8 3:9` (the first single pin gets edge capture;
-/// further single pins are polled, which is coarse on silicon: ~21 cycles/sample).
-const DEFAULT_LINES: [MeshLine; 1] = [MeshLine { drive: 1, sense: 1 }];
 /// probe round pacing, ms (the BIO itself needs ~5 us per round)
 const ROUND_MS: usize = 20;
 /// guard: one heartbeat log line per this many rounds (~1 min), to keep the
@@ -41,148 +37,6 @@ const ROUND_MS: usize = 20;
 const HEARTBEAT_ROUNDS: u32 = 3000;
 /// guard at boot: let USB, keystore and the HAL settle before enrolling
 const BOOT_ARM_DELAY_MS: usize = 3000;
-
-struct Policy {
-    enroll: usize,
-    rel_pct: u32,
-    abs: u32,
-    /// per-line floor override: lines timed by hardware edge capture have no
-    /// sampling step (+-1 count), so they get a much tighter floor
-    floors: Vec<u32>,
-    /// per-line: apply the relative band? Edge-captured pads use the floor only.
-    use_rel: Vec<bool>,
-    confirm: u32,
-    samples: Vec<[Vec<u32>; 2]>,
-    base: Option<Vec<[u32; 2]>>,
-    /// slow baseline tracker, 64x the running mean (EWMA, alpha = 1/64), updated
-    /// only on clean rounds: follows thermal drift, not a touch
-    track: Vec<[u32; 2]>,
-    strikes: Vec<u32>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Reason {
-    StaticMismatch = 1,
-    NoEdge = 2,
-    SlowEdge = 3,
-    FastEdge = 4,
-}
-
-impl Policy {
-    fn new(n: usize, enroll: usize, rel_pct: u32, abs: u32, confirm: u32) -> Self {
-        Policy {
-            enroll,
-            rel_pct,
-            abs,
-            floors: vec![abs; n],
-            use_rel: vec![true; n],
-            track: vec![[0, 0]; n],
-            confirm,
-            samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
-            base: None,
-            strikes: vec![0; n],
-        }
-    }
-
-    fn armed(&self) -> bool { self.base.is_some() }
-
-    fn median(v: &[u32]) -> u32 {
-        let mut s = v.to_vec();
-        s.sort();
-        s[s.len() / 2]
-    }
-
-    /// Returns (line, reason, confirmed) for each suspicious line.
-    fn observe(&mut self, r: &MeshReport) -> Vec<(usize, Reason, bool)> {
-        let n = self.samples.len();
-        if self.base.is_none() {
-            for i in 0..n {
-                let e = ((r.edges >> i) & 1) as usize;
-                if r.delays[i] < DELAY_TIMEOUT {
-                    self.samples[i][e].push(r.delays[i]);
-                }
-            }
-            let total: usize = self.samples.iter().map(|s| s[0].len() + s[1].len()).sum();
-            if self.samples.iter().all(|s| s[0].len() + s[1].len() >= 3) && total >= self.enroll * n {
-                self.base = Some(
-                    self.samples
-                        .iter()
-                        .map(|s| {
-                            let all: Vec<u32> = s[0].iter().chain(s[1].iter()).copied().collect();
-                            let pick =
-                                |e: usize| if s[e].len() >= 3 { Self::median(&s[e]) } else { Self::median(&all) };
-                            [pick(0), pick(1)]
-                        })
-                        .collect(),
-                );
-            }
-            return Vec::new();
-        }
-        if self.track[0] == [0, 0] {
-            let base = self.base.as_ref().unwrap();
-            for i in 0..n {
-                self.track[i] = [base[i][0] * 64, base[i][1] * 64];
-            }
-        }
-        let mut out = Vec::new();
-        for i in 0..n {
-            let e = ((r.edges >> i) & 1) as usize;
-            let d = r.delays[i];
-            let b = (self.track[i][e] + 32) / 64;
-            let rel = if self.use_rel[i] { b * self.rel_pct / 100 } else { 0 };
-            let slack = core::cmp::max(rel, self.floors[i]);
-            let reason = if (r.mismatch >> i) & 1 != 0 {
-                Some(Reason::StaticMismatch)
-            } else if d >= DELAY_TIMEOUT {
-                Some(Reason::NoEdge)
-            } else if d > b + slack {
-                Some(Reason::SlowEdge)
-            } else if d + slack < b {
-                Some(Reason::FastEdge)
-            } else {
-                None
-            };
-            match reason {
-                Some(why) => {
-                    self.strikes[i] += 1;
-                    out.push((i, why, self.strikes[i] >= self.confirm));
-                }
-                None => {
-                    self.strikes[i] = 0;
-                    // clean round: let the baseline follow slow drift
-                    let t = &mut self.track[i][e];
-                    *t = *t - *t / 64 + d;
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Detector + wiring configuration, shared by `scan`, `watch` and the guard.
-#[derive(Clone)]
-struct MeshConfig {
-    lines: Vec<MeshLine>,
-    settle: u32,
-    timeout: u32,
-    rel_pct: u32,
-    abs: u32,
-    pad_floor: u32,
-    confirm: u32,
-    enroll: usize,
-}
-
-impl MeshConfig {
-    fn policy(&self) -> Policy {
-        let mut policy = Policy::new(self.lines.len(), self.enroll, self.rel_pct, self.abs, self.confirm);
-        // the first single-pin line is timed by hardware edge capture (see the driver)
-        if let Some(i) = self.lines.iter().position(|l| l.is_single()) {
-            policy.floors[i] = self.pad_floor;
-            policy.use_rel[i] = false;
-        }
-        policy
-    }
-}
 
 fn fingerprint(data: &[u8; 32]) -> u32 {
     // FNV-1a: enough to show "same secret / different secret / gone"
@@ -236,66 +90,37 @@ fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) {
     ks.write_app_key(LOG_SLOT, &log).ok();
 }
 
-/// What the guard thread publishes for `mesh status`.
-#[derive(Clone, Default)]
-struct GuardStatus {
-    running: bool,
+/// The console's guard: a `MeshGuard` whose hooks protect the RRAM vault.
+struct ConsoleGuard {
+    guard: MeshGuard,
     from_boot: bool,
-    state: String,
-    rounds: u32,
-    armed_at: Option<u32>,
-    baseline: Option<Vec<[u32; 2]>>,
-    /// per line, over all armed rounds
-    min: Vec<u32>,
-    max: Vec<u32>,
-    /// single-round anomalies that did not confirm
-    suspects: u32,
 }
 
-struct Guard {
-    stop: Arc<AtomicBool>,
-    status: Arc<Mutex<GuardStatus>>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Guard {
-    fn running(&self) -> bool { self.status.lock().map(|s| s.running).unwrap_or(false) }
-
-    fn start(cfg: MeshConfig, from_boot: bool) -> Guard {
-        let stop = Arc::new(AtomicBool::new(false));
-        let status = Arc::new(Mutex::new(GuardStatus {
-            running: true,
-            from_boot,
-            state: "starting".to_string(),
-            ..Default::default()
-        }));
-        let handle = std::thread::spawn({
-            let stop = stop.clone();
-            let status = status.clone();
-            move || guard_thread(cfg, from_boot, stop, status)
-        });
-        Guard { stop, status, handle: Some(handle) }
+impl ConsoleGuard {
+    fn start(cfg: &GuardConfig, from_boot: bool) -> ConsoleGuard {
+        let cfg = GuardConfig {
+            round_ms: ROUND_MS,
+            heartbeat_rounds: HEARTBEAT_ROUNDS,
+            start_delay_ms: if from_boot { BOOT_ARM_DELAY_MS } else { 0 },
+            ..cfg.clone()
+        };
+        let hooks = VaultHooks { cfg: cfg.clone(), from_boot, ks: None, trng: None };
+        ConsoleGuard { guard: MeshGuard::spawn(cfg, hooks), from_boot }
     }
 
-    fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.handle.take() {
-            h.join().ok();
-        }
-    }
+    fn running(&self) -> bool { self.guard.running() }
+
+    fn stop(&mut self) { self.guard.stop() }
 
     fn describe(&self) -> String {
-        let s = match self.status.lock() {
-            Ok(s) => s.clone(),
-            Err(_) => return "guard: status unavailable".to_string(),
-        };
+        let s = self.guard.status();
         let mut out = format!(
             "guard {} ({}) round {}",
             if s.running { "RUNNING" } else { "STOPPED" },
             s.state,
             s.rounds
         );
-        if s.from_boot {
+        if self.from_boot {
             out.push_str(", armed at boot");
         }
         if let (Some(at), Some(base)) = (s.armed_at, s.baseline.as_ref()) {
@@ -314,172 +139,85 @@ impl Guard {
     }
 }
 
-/// The background watch loop. It owns its own connections (TRNG, ticktimer,
-/// keystore) and its own `Mesh`, so it never touches the console's state.
-fn guard_thread(cfg: MeshConfig, from_boot: bool, stop: Arc<AtomicBool>, status: Arc<Mutex<GuardStatus>>) {
-    let set = |f: &mut dyn FnMut(&mut GuardStatus)| {
-        if let Ok(mut s) = status.lock() {
-            f(&mut s)
+/// Guard hooks for the vault: TRNG challenges, and a confirmed tamper wipes
+/// slot 200 and appends to the log in slot 201. Connections are opened in the
+/// guard thread (`start`), after the boot delay, so console start-up never
+/// blocks on the keystore.
+struct VaultHooks {
+    cfg: GuardConfig,
+    from_boot: bool,
+    ks: Option<keystore::Keystore>,
+    trng: Option<bao1x_hal_service::trng::Trng>,
+}
+
+impl GuardHooks for VaultHooks {
+    fn start(&mut self) -> Result<(), String> {
+        let xns = xous_names::XousNames::new().map_err(|e| format!("no xous-names: {:?}", e))?;
+        self.trng = Some(bao1x_hal_service::trng::Trng::new(&xns).map_err(|e| format!("no TRNG: {:?}", e))?);
+        let ks = keystore::Keystore::new(&xns);
+        if self.from_boot && !vault_sealed(&ks) {
+            return Err("idle: vault empty at boot".to_string());
         }
-    };
-    let finish = |state: String| {
-        if let Ok(mut s) = status.lock() {
-            s.running = false;
-            s.state = state;
-        }
-    };
-    let xns = xous_names::XousNames::new().unwrap();
-    let tt = ticktimer::Ticktimer::new().unwrap();
-    let ks = keystore::Keystore::new(&xns);
-    let trng = match bao1x_hal_service::trng::Trng::new(&xns) {
-        Ok(t) => t,
-        Err(e) => {
-            finish(format!("no TRNG: {:?}", e));
-            return;
-        }
-    };
-    if from_boot {
-        tt.sleep_ms(BOOT_ARM_DELAY_MS).ok();
-        if !vault_sealed(&ks) {
-            finish("idle: vault empty at boot".to_string());
-            return;
-        }
+        self.ks = Some(ks);
+        Ok(())
     }
-    let mut mesh = match Mesh::new(&cfg.lines, cfg.settle, cfg.timeout) {
-        Ok(m) => m,
-        Err(e) => {
-            log::info!("MESH guard: mesh init failed: {:?}", e);
-            finish(format!("mesh init failed: {:?}", e));
-            return;
-        }
-    };
-    let n = cfg.lines.len();
-    let mut policy = cfg.policy();
-    log::info!(
-        "MESH guard start{} lines={:?} tol={}%/{} pad={} | {}",
-        if from_boot { " (boot)" } else { "" },
-        cfg.lines,
-        cfg.rel_pct,
-        cfg.abs,
-        cfg.pad_floor,
-        vault_status(&ks)
-    );
-    set(&mut |s| {
-        s.state = "enrolling".to_string();
-        s.min = vec![u32::MAX; n];
-        s.max = vec![0; n];
-    });
-    let mut win_min = vec![u32::MAX; n];
-    let mut win_max = vec![0u32; n];
-    let mut k = 0u32;
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            log::info!("MESH guard disarmed after {} rounds", k);
-            finish("disarmed".to_string());
-            return;
-        }
-        let challenge = trng.get_u32().unwrap_or(0);
-        let r = match mesh.round(challenge, std::time::Duration::from_millis(50)) {
-            Ok(r) => r,
-            Err(e) => {
-                // a pad that never rises (shorted low) stalls the BIO: no report is itself a tamper
-                log::info!("MESH guard: no report from BIO: {:?}", e);
-                if policy.armed() {
-                    zeroize(&ks, 0xFF, Reason::NoEdge, k);
-                    log::info!("MESH TAMPER reason=NoReport");
-                    log::info!("MESH ZEROIZED {}", vault_status(&ks));
-                    finish(format!("TAMPER NoReport at round {}", k));
+
+    fn challenge(&mut self) -> u32 { self.trng.as_ref().and_then(|t| t.get_u32().ok()).unwrap_or(0) }
+
+    fn event(&mut self, ev: &GuardEvent) {
+        let Some(ks) = self.ks.as_ref() else { return };
+        match ev {
+            GuardEvent::Started { lines } => log::info!(
+                "MESH guard start{} lines={:?} tol={}%/{} pad={} | {}",
+                if self.from_boot { " (boot)" } else { "" },
+                lines,
+                self.cfg.rel_pct,
+                self.cfg.abs,
+                self.cfg.pad_floor,
+                vault_status(ks)
+            ),
+            GuardEvent::Armed { round, baseline } => {
+                log::info!("MESH guard armed at round {} baseline={:?}", round, baseline)
+            }
+            GuardEvent::Suspect { round, report, findings } => {
+                let f: Vec<_> = findings.iter().map(|f| (f.line, f.reason)).collect();
+                log::info!("{}", MeshCmd::fmt_round(*round, report, &format!("suspect {:?}", f)));
+            }
+            GuardEvent::Heartbeat { round, min, max, tracked } => {
+                log::info!("MESH guard round {} window min={:?} max={:?} tracked={:?}", round, min, max, tracked)
+            }
+            GuardEvent::Tamper { round, line, reason, report } => {
+                if let (Some(line), Some(r)) = (line, report) {
+                    log::info!(
+                        "{}",
+                        MeshCmd::fmt_round(*round, r, &format!("TAMPER line={} reason={:?}", line, reason))
+                    );
                 } else {
-                    finish(format!("BIO stopped reporting during enrollment: {:?}", e));
+                    log::info!("MESH TAMPER reason={:?}", reason);
                 }
-                return;
+                zeroize(ks, line.unwrap_or(0xFF), *reason, *round);
+                log::info!("MESH ZEROIZED {}", vault_status(ks));
             }
-        };
-        let was_armed = policy.armed();
-        let findings = policy.observe(&r);
-        let confirmed = findings.iter().find(|f| f.2).copied();
-        if policy.armed() && !was_armed {
-            log::info!("MESH guard armed at round {} baseline={:?}", k, policy.base.as_ref().unwrap());
+            GuardEvent::Stopped { round, state } => log::info!("MESH guard stopped after {} rounds: {}", round, state),
         }
-        if !findings.is_empty() {
-            let state = match confirmed {
-                Some((line, why, _)) => format!("TAMPER line={} reason={:?}", line, why),
-                None => format!("suspect {:?}", findings.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>()),
-            };
-            log::info!("{}", MeshCmd::fmt_round(k, &r, &state));
-        }
-        for (i, d) in r.delays.iter().enumerate() {
-            win_min[i] = win_min[i].min(*d);
-            win_max[i] = win_max[i].max(*d);
-        }
-        set(&mut |s| {
-            s.rounds = k + 1;
-            if policy.armed() {
-                if s.armed_at.is_none() {
-                    s.armed_at = Some(k);
-                    s.baseline = policy.base.clone();
-                    s.state = "armed".to_string();
-                }
-                for (i, d) in r.delays.iter().enumerate() {
-                    s.min[i] = s.min[i].min(*d);
-                    s.max[i] = s.max[i].max(*d);
-                }
-                if !findings.is_empty() && confirmed.is_none() {
-                    s.suspects += 1;
-                }
-            }
-        });
-        if k % HEARTBEAT_ROUNDS == HEARTBEAT_ROUNDS - 1 {
-            let track: Vec<u32> = policy.track.iter().map(|t| (t[1] + 32) / 64).collect();
-            log::info!(
-                "MESH guard round {} window min={:?} max={:?} tracked={:?}",
-                k + 1,
-                win_min,
-                win_max,
-                track
-            );
-            win_min.iter_mut().for_each(|v| *v = u32::MAX);
-            win_max.iter_mut().for_each(|v| *v = 0);
-        }
-        if let Some((line, why, _)) = confirmed {
-            zeroize(&ks, line, why, k);
-            log::info!("MESH ZEROIZED {}", vault_status(&ks));
-            finish(format!("TAMPER line={} reason={:?} at round {}", line, why, k));
-            return;
-        }
-        k = k.wrapping_add(1);
-        tt.sleep_ms(ROUND_MS).ok();
     }
 }
 
 pub struct MeshCmd {
-    cfg: MeshConfig,
+    cfg: GuardConfig,
     keystore: Option<keystore::Keystore>,
-    guard: Option<Guard>,
+    guard: Option<ConsoleGuard>,
 }
 
 impl MeshCmd {
     pub fn new() -> Self {
-        let cfg = MeshConfig {
-            lines: DEFAULT_LINES.to_vec(),
-            settle: DEFAULT_SETTLE,
-            timeout: DEFAULT_TIMEOUT,
-            // same band as sim/attack_matrix.py: +-10 % or 24 cycles (34 ns), whichever is
-            // wider. The floor must exceed one polling step, or an edge sitting on a
-            // sample boundary flips between adjacent samples and false-alarms.
-            rel_pct: 10,
-            abs: 24,
-            // edge-captured pads: absolute rule, no percentage. On silicon the bare
-            // PB1 pad read 52 +-1, drifting to 54 over 7 minutes (tracked); a
-            // fingertip read 56-302.
-            pad_floor: 3,
-            confirm: 2,
-            enroll: 32,
-        };
+        // bare-board default (the PB1 pad, edge-captured) with the tolerances
+        // validated in co-simulation and on silicon; see GuardConfig::new
+        let cfg = GuardConfig::default();
         // A sealed vault is guarded from boot. The thread waits for the system to
         // settle, then checks the vault itself and exits quietly if it is empty, so
         // console start-up never blocks on the keystore.
-        let guard = Some(Guard::start(cfg.clone(), true));
+        let guard = Some(ConsoleGuard::start(&cfg, true));
         MeshCmd { cfg, keystore: None, guard }
     }
 
@@ -595,7 +333,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                         g.stop(); // reap the finished thread
                     }
                     let note = if vault_sealed(self.ks(env)) { "" } else { " (vault EMPTY: detections are logged only)" };
-                    self.guard = Some(Guard::start(self.cfg.clone(), false));
+                    self.guard = Some(ConsoleGuard::start(&self.cfg, false));
                     write!(
                         ret,
                         "guard started on {:?}{}; it enrolls for ~1 s, then `mesh status` shows it armed",
@@ -666,7 +404,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                 if watch {
                     log::info!("MESH {}", self.vault_status(env));
                 }
-                let mut policy = self.cfg.policy();
+                let mut policy = Detector::new(&self.cfg);
                 let mut k = 0u32;
                 while k < rounds {
                     let challenge = env.trng.get_u32().unwrap_or(0);
@@ -677,7 +415,7 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                             // low) stalls the BIO: no report is itself a tamper.
                             log::info!("MESH no report from BIO: {:?}", e);
                             if watch && policy.armed() {
-                                zeroize(self.ks(env), 0xFF, Reason::NoEdge, k);
+                                zeroize(self.ks(env), 0xFF, Reason::NoReport, k);
                                 log::info!("MESH TAMPER reason=NoReport");
                                 log::info!("MESH ZEROIZED {}", self.vault_status(env));
                             }
@@ -686,13 +424,13 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     };
                     let was_armed = policy.armed();
                     let findings = if watch { policy.observe(&r) } else { Vec::new() };
-                    let confirmed = findings.iter().find(|f| f.2);
+                    let confirmed = findings.iter().find(|f| f.confirmed);
                     let state = if !watch {
                         "scan".to_string()
-                    } else if let Some((line, why, _)) = confirmed {
-                        format!("TAMPER line={} reason={:?}", line, why)
+                    } else if let Some(f) = confirmed {
+                        format!("TAMPER line={} reason={:?}", f.line, f.reason)
                     } else if !findings.is_empty() {
-                        format!("suspect {:?}", findings.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>())
+                        format!("suspect {:?}", findings.iter().map(|f| (f.line, f.reason)).collect::<Vec<_>>())
                     } else if policy.armed() {
                         "armed".to_string()
                     } else {
@@ -724,10 +462,10 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                         log::info!("{}", Self::fmt_round(k, &r, &state));
                     }
                     if policy.armed() && !was_armed {
-                        log::info!("MESH armed baseline={:?}", policy.base.as_ref().unwrap());
+                        log::info!("MESH armed baseline={:?}", policy.baseline().unwrap());
                     }
-                    if let Some((line, why, _)) = confirmed.copied() {
-                        zeroize(self.ks(env), line, why, k);
+                    if let Some(f) = confirmed.copied() {
+                        zeroize(self.ks(env), f.line, f.reason, k);
                         log::info!("MESH ZEROIZED {}", self.vault_status(env));
                         break;
                     }

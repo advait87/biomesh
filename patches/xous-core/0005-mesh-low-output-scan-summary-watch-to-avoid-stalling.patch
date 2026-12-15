@@ -1,8 +1,8 @@
 From eacd250cb5505de5110e0c57950b97bbb67ae86a Mon Sep 17 00:00:00 2001
 From: Advait <advaitandhale87@gmail.com>
 Date: Mon, 14 Dec 2026 12:47:01 +0530
-Subject: [PATCH 5/9] mesh: low-output scan summary / watch, to avoid stalling
- the USB console
+Subject: [PATCH 05/10] mesh: low-output scan summary / watch, to avoid
+ stalling the USB console
 
 ---
  Cargo.lock                                |  1 +

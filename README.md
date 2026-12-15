@@ -159,6 +159,19 @@ the internal pull-up recharging it. The first pad is timed by hardware edge
 capture (the core's quantum is clocked from that pin); further pads are polled,
 which is coarse on silicon. A bare Dabao needs no extra parts for these.
 
+## Use it in your app
+
+The detector and the background guard are a library in `bio-lib`, so any
+Xous app can put its own keys behind the mesh: pick the lines, implement
+three hooks (open connections, give a TRNG word per round, wipe on `Tamper`),
+and call `MeshGuard::spawn`. The `mesh` console command is one user of this
+API. Guide, events and configuration: [docs/SDK.md](docs/SDK.md).
+
+```rust
+let cfg = GuardConfig::new(vec![MeshLine::single(1), MeshLine::pair(2, 3)]);
+let guard = MeshGuard::spawn(cfg, MyHooks::default()); // GuardHooks: start / challenge / event
+```
+
 ## Repository
 
 | path | what |
@@ -172,6 +185,7 @@ which is coarse on silicon. A bare Dabao needs no extra parts for these.
 | `tools/sync-xous.sh` | rebuilds the BIO program into a xous-core checkout |
 | `tools/flash.sh` | flashes the three `.uf2` onto a Dabao in boot1 and boots it |
 | `tools/dabao_bridge.py`, `tools/dabao_run.sh` | one persistent console session; send a command, print its output |
+| `docs/SDK.md` | using the mesh guard from your own Xous app |
 | `docs/silicon/` | console logs from the runs on the Dabao |
 | `video/` | the explainer video as code (Remotion: React + SVG, rendered headless) |
 | `patches/bio-sim-driven-cosim.patch` | bio-sim improvements needed for co-simulation (below) |
@@ -179,8 +193,9 @@ which is coarse on silicon. A bare Dabao needs no extra parts for these.
 
 The Xous side is a patch series against xous-core
 (`patches/xous-core/`, base recorded in `BASE`): a `bio-lib` driver
-(`libs/bio-lib/src/c/mesh/`, readable copy in `xous/bio-lib-mesh/`) and the
-`mesh` console command (`xous/dabao-console/mesh.rs`).
+and reusable guard API (`libs/bio-lib/src/c/mesh/`, readable copy in
+`xous/bio-lib-mesh/`, guide in [docs/SDK.md](docs/SDK.md)) and the `mesh`
+console command built on it (`xous/dabao-console/mesh.rs`).
 
 ## Reproduce
 

@@ -1,7 +1,7 @@
 From f0a953361141f92b1a8f593af7fec60a618fbb7d Mon Sep 17 00:00:00 2001
 From: Advait <advaitandhale87@gmail.com>
 Date: Mon, 14 Dec 2026 00:29:14 +0530
-Subject: [PATCH 3/9] mesh: pad burst timing + discharge check
+Subject: [PATCH 03/10] mesh: pad burst timing + discharge check
 
 ---
  libs/bio-lib/src/c/mesh/main.c  |  35 +-

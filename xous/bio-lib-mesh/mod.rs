@@ -5,9 +5,11 @@
 //! cycle. See `main.c` for the BIO side and the wire protocol.
 //!
 //! The driver is deliberately policy-free: it hands back raw per-round
-//! reports. Enrollment, thresholds and the zeroize decision live in the
-//! caller (the `mesh` console command / vault service), so the same policy
-//! code can be tested against the RTL co-simulation in `biomesh/sim`.
+//! reports. Enrollment, thresholds and tamper decisions live in [`guard`]
+//! ([`Detector`], [`MeshGuard`]), which any Xous app can use to protect its own
+//! secrets; the same policy is tested against the RTL co-simulation in
+//! `biomesh/sim`.
+pub mod guard;
 mod mesh;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,7 @@ use bao1x_api::bio::*;
 use bao1x_api::bio_resources::*;
 use bao1x_api::{IoSetup, IoxDir, IoxEnable, IoxFunction};
 use bao1x_hal::bio::{Bio, CoreCsr};
+pub use guard::*;
 pub use mesh::*;
 use utralib::utra::bio_bdma;
 
