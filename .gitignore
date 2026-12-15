@@ -3,3 +3,4 @@ __pycache__/
 *.s
 bio/*/zig-out/
 firmware/*.uf2
+.DS_Store

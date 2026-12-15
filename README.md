@@ -8,7 +8,7 @@ Baochip-1x has one on the die. This project extends that idea **off the die**,
 to the board or the enclosure, using the BIO: four open-source RISC-V cores
 that sit directly on the GPIO pins and count time in 700 MHz fabric cycles.
 
-- A BIO core drives a **fresh TRNG challenge** onto every mesh wire each
+- A BIO core drives a **fresh random challenge** (TRNG-seeded) onto every mesh wire each
   round and checks that each far end reads it back. A cut, a short to a rail,
   a bridge between wires, or a recorded signal replayed into a cut wire all
   break the challenge, and they can't be pre-recorded or predicted.
@@ -18,8 +18,10 @@ that sit directly on the GPIO pins and count time in 700 MHz fabric cycles.
   most of the loop (faster), a cut never arrives. Bare pads are timed by
   hardware edge capture: the pad itself clocks the BIO core's quantum, so the
   edge is timestamped to the cycle with no polling.
-- A Xous command (`mesh`) on the main CPU enrolls the fingerprint, watches,
-  and on a confirmed anomaly **zeroizes a secret sealed in RRAM** (keystore
+- A Xous command (`mesh`) on the main CPU enrolls the fingerprint and runs a
+  **background guard thread, armed automatically at every boot while a secret
+  is sealed** (the console stays free). On a confirmed anomaly, or if the BIO
+  core goes silent, it **zeroizes a secret sealed in RRAM** (keystore
   app-key slot 200, owned by the separate keystore process) and records the
   event in a tamper log that survives reboot (slot 201).
 
@@ -43,11 +45,28 @@ mesh watch 20000               MESH armed baseline=[[52, 52]]
 reflash + reboot, mesh status  vault EMPTY | tamper events 1 (last: line 0 reason 3 round 19635)
 ```
 
+**Guarded from boot, then left overnight**
+([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)): no command
+was typed to arm it. With the vault sealed, the guard armed itself ~3 s after
+boot, ran 33,373 clean rounds, and zeroized on a fingertip. After a reseal and
+reboot it re-armed on its own and then ran unattended for 9 h 53 min:
+
+```
+(boot, vault sealed)           MESH guard armed at round 31 baseline=[[52, 52]]
+  ...33,373 clean rounds...    MESH 33402 d=56r suspect [(0, SlowEdge)]
+  (fingertip on PB1 + GND)     MESH 33403 d=56r TAMPER line=0 reason=SlowEdge
+                               MESH ZEROIZED vault EMPTY | tamper events 2
+mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
+  (untouched overnight)        MESH guard round 1776000 window min=[51] max=[55] tracked=[52]
+                               0 suspects, 0 false alarms, vault still sealed
+```
+
 | PB1 pad | rounds | BIO `x31` counts, release → rising edge |
 |---|---|---|
 | untouched, short runs | 280 | 51 – 53 |
 | untouched, 7 min watch | 20,000 | 52 – 54 (slow thermal drift, no alarm) ([log](docs/silicon/watch-clean-20000.txt)) |
 | untouched, final firmware, 10 min watch | 30,000 | 51 – 53, no alarm, vault still sealed ([log](docs/silicon/watch-clean-30000-final.txt)) |
+| untouched, guard armed at boot, overnight (9 h 53 min) | 1,776,000 | 51 – 54 all night, one 55 in the last 3,000-round window; 0 suspects ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)) |
 | fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 |
 | fingertip edge on PB1 + GND (the zeroize run) | — | 56 – 57 |
 | plastic stylus tip / printed label only | — | no change (insulators) |
@@ -108,7 +127,9 @@ Full table and raw data: [`docs/attack-matrix.md`](docs/attack-matrix.md),
   timestamped. On a closed microcontroller you would be guessing at the input
   path; here you can read it in the RTL, simulate it, and compare with silicon
   (we did, and found pin reads ~2x slower on silicon than in bio-sim; below).
-- **Fresh challenges come from the on-chip TRNG**, and the secret lives in
+- **Fresh challenges are seeded by the on-chip TRNG** (Xous's Dabao TRNG
+  client is a ChaCha8 CSPRNG reseeded from the kernel TRNG every 128 calls),
+  and the secret lives in
   on-chip RRAM behind the keystore process, so there is no external flash or
   bus to probe.
 - **It extends the chip's own security mesh** (`bao1x-hal` `mesh_check`)
@@ -211,9 +232,12 @@ tools/dabao_run.sh "mesh scan 200" "mesh done"          # send one command, prin
 ```
 mesh                  # help
 mesh scan 200         # timing summary for the PB1 pad (or your lines), no policy
-mesh seal             # 32 TRNG bytes into RRAM app-key slot 200
-mesh watch            # enroll, arm, watch ~6000 rounds; fingertip on PB1+GND -> ZEROIZED
-mesh status           # vault state + persistent tamper log (slot 201)
+mesh seal             # 32 fresh random bytes (TRNG-seeded) into RRAM app-key slot 200;
+                      # from now on every boot arms the guard ~3 s in
+mesh arm              # guard in the background; fingertip on PB1+GND -> ZEROIZED
+mesh status           # vault state, persistent tamper log (slot 201), guard state
+mesh disarm           # stop the guard (needed before scan/watch, which use the same BIO core)
+mesh watch            # foreground watch ~6000 rounds, printing every round's verdict
 mesh lines 1 0:8 3:9  # PB1 pad (edge capture) + two wire loops (drive:sense, BIO pin numbers)
 mesh tol 10 24 3      # loop band %, loop floor, pad floor (counts)
 mesh reboot           # back to boot1 for reflashing, no button needed
@@ -261,15 +285,18 @@ mesh reboot           # back to boot1 for reflashing, no button needed
   the tracker would be absorbed, not flagged. A production design would bound
   total drift from enrollment.
 - On silicon the touch margin on a bare pad is small for a light touch (56–57
-  vs a 52–54 baseline). A real deployment puts a guard trace or enclosure foil
+  vs a 52–54 baseline; the alarm threshold is tracked baseline + 3, and the
+  overnight soak's highest reading, 55, sat one count under it). A real deployment puts a guard trace or enclosure foil
   on the pad, which is what the loop mesh and the demo rig do.
 - The wired loop mesh is validated in co-simulation; on silicon only the bare
   pad has been run so far (the board has no headers until the demo call).
 - A bridge is modelled as wired-AND; a real short between two push-pull
   drivers is a contention level that may read either way, which the random
   challenge still catches on the rounds where the two lines disagree.
-- Detection latency is bounded by the round rate. The Xous command paces
-  rounds at 20 ms for a readable console; the BIO itself needs ~5 µs.
+- Detection latency is bounded by the round rate. The guard paces rounds at
+  20 ms (two strikes = ~40 ms); the BIO itself needs ~5 µs per round.
+- The guard arms ~3 s after boot, once Xous services are up. An attacker who
+  can power-cycle the board gets that window on every boot.
 - The on-die mesh status is not yet read from Xous (its CSR is only touched
   in boot code today).
 

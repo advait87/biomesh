@@ -10,7 +10,7 @@ https://github.com/advait87/biomesh (make public before submitting)
 
 **One-line summary**
 An active tamper mesh for the Baochip-1x, built on the open BIO I/O
-co-processor: TRNG-challenged wire loops and touch pads, timed in 700 MHz
+co-processor: randomly challenged wire loops and touch pads, timed in 700 MHz
 cycles, that zeroize a secret sealed in RRAM when cut, shorted, bridged,
 probed or bypassed.
 
@@ -18,21 +18,23 @@ probed or bypassed.
 Secure elements and HSMs protect keys with an active mesh: wires that are
 constantly checked, so cutting or probing them wipes the key. The Baochip-1x
 has one on the die; this project extends the idea off the die, to the board
-or the enclosure, using the BIO. One BIO core drives a fresh TRNG challenge
+or the enclosure, using the BIO. One BIO core drives a fresh random (TRNG-seeded) challenge
 onto every mesh wire each round and checks the far ends read it back, then
 times each wire's edge against the 700 MHz cycle counter. The RC delay is a
 fingerprint of the physical wire: a probe adds capacitance, a bypass jumper
 removes it, a cut never arrives. Bare pads are timed by hardware edge capture
-(the pad's rising edge clocks the BIO core's quantum). A Xous console command
-enrolls the fingerprint, watches, and on a confirmed anomaly zeroizes a
-32-byte TRNG secret held in an RRAM app-key slot behind the keystore process,
+(the pad's rising edge clocks the BIO core's quantum). A Xous guard thread
+(armed automatically at every boot while a secret is sealed, console left
+free) enrolls the fingerprint, watches, and on a confirmed anomaly zeroizes a
+32-byte random secret held in an RRAM app-key slot behind the keystore process,
 and writes a tamper log that survives reboots and reflashing.
 
 **Does it work? Board or simulator?**
-Both. On a Dabao, a bare-board run went seal → armed → fingertip on the PB1
-pad → TAMPER → ZEROIZED, and the tamper log survived a reflash; an untouched
-pad read 52–54 counts for 20,000 rounds with no false alarm (logs in
-docs/silicon). The wired-loop mesh is validated by co-simulating the
+Both. On a Dabao, the guard armed itself at boot over a sealed secret, and a
+fingertip on the PB1 pad went suspect → TAMPER → ZEROIZED; the tamper log
+survives reboots and reflashing. Resealed and left untouched overnight, the
+boot-armed guard ran 1,776,000 rounds (9 h 53 min) with 0 suspects and 0 false
+alarms (pad read 51–55 counts; logs in docs/silicon). The wired-loop mesh is validated by co-simulating the
 unmodified BIO RTL in bio-sim against a physical model of the wires: probe,
 bypass, cut, shorts, bridge and replay are each detected 20/20 across five
 random meshes, almost always in two rounds (~10 µs of BIO time), with 0 false
@@ -40,7 +42,7 @@ alarms in 12,000 clean rounds. Every number comes from a script in the repo.
 
 **Which parts of the chip does it use?**
 BIO (one PicoRV32 core: GPIO register file, x31 cycle counter, quantum
-clocked from an external pin, FIFOs), the TRNG (fresh challenge every round
+clocked from an external pin, FIFOs), the TRNG (seeds the fresh challenge every round
 and the sealed secret), RRAM app-key slots via the keystore process (secret
 and tamper log), Xous processes and messages (the console, keystore and HAL
 services are separate MMU-isolated processes). It extends the same idea as
@@ -70,7 +72,11 @@ header; the Xous driver (`bio-lib` c/mesh) and `mesh` command apply as a patch
 series to xous-core. `sim/meshworld.py` is a reusable pattern for testing any
 BIO program against an external circuit model. A board designer can route a
 guard trace or enclosure foil to a spare pin and get tamper response with no
-extra parts.
+extra parts. And any key store on the chip (an HSM, a signer, an app
+platform's key service) can sit behind it: the mesh decides, the keystore
+process wipes, and nothing else needs to change. Most entries in this
+hackathon keep keys on the Dabao; this is the piece that defends them
+physically.
 
 **How did you use AI?**
 Claude (Anthropic) pair-programmed throughout: reading the BIO RTL, bio-sim

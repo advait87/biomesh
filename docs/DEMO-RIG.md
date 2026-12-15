@@ -6,10 +6,14 @@ running the same firmware.
 ## A. Bare board (works with nothing but the Dabao)
 
 ```
-mesh status             # tamper log from earlier runs persists in RRAM
-mesh seal
-mesh watch 20000        # armed after ~32 rounds
+mesh status             # tamper log persists in RRAM; a sealed vault shows "guard RUNNING (armed) ... at boot"
+mesh seal               # if the vault is empty
+mesh arm                # armed after ~32 rounds, console stays free
 ```
+
+To show boot arming: `mesh seal`, unplug/replug (or `mesh reboot`, then `boot`),
+`mesh status` → `guard RUNNING (armed) ..., armed at boot`. For a per-round
+printout instead, `mesh disarm` then `mesh watch 20000`.
 
 Then rest a **bare fingertip across the PB1 ring and the GND ring next to it**
 (pinout order `RUN · PB1 · GND`). Never touch `RUN`: it disturbs the chip and
@@ -28,9 +32,11 @@ piece of kitchen foil, tape.
   you also want the touch demo.
 - Optional "enclosure": foil taped over the wires on a single-pin line, so
   touching the box is a probe.
-- `mesh lines <d0>:<s0> <d1>:<s1> ...` then `mesh seal`, `mesh watch`.
+- `mesh disarm`, `mesh lines <d0>:<s0> <d1>:<s1> ...`, `mesh scan 200`, then
+  `mesh seal`, `mesh arm`. (A guard started at boot keeps the default lines
+  until it is disarmed; lines are not persisted across reboots.)
 
-Attacks to show, in order (each needs `mesh seal` + `mesh watch` again):
+Attacks to show, in order (each needs `mesh seal` + `mesh arm` again):
 
 1. Touch a wire with a finger → slow-edge → ZEROIZED.
 2. Clip a scope/multimeter probe on → slow-edge.
