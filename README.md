@@ -49,7 +49,8 @@ reflash + reboot, mesh status  vault EMPTY | tamper events 1 (last: line 0 reaso
 ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)): no command
 was typed to arm it. With the vault sealed, the guard armed itself ~3 s after
 boot, ran 33,373 clean rounds, and zeroized on a fingertip. After a reseal and
-reboot it re-armed on its own and then ran unattended for 9 h 53 min:
+reboot it re-armed on its own and then ran unattended for 10 h 23 min, until
+the board was unplugged:
 
 ```
 (boot, vault sealed)           MESH guard armed at round 31 baseline=[[52, 52]]
@@ -57,7 +58,7 @@ reboot it re-armed on its own and then ran unattended for 9 h 53 min:
   (fingertip on PB1 + GND)     MESH 33403 d=56r TAMPER line=0 reason=SlowEdge
                                MESH ZEROIZED vault EMPTY | tamper events 2
 mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
-  (untouched overnight)        MESH guard round 1776000 window min=[51] max=[55] tracked=[52]
+  (untouched overnight)        MESH guard round 1869000 window min=[52] max=[52] tracked=[52]
                                0 suspects, 0 false alarms, vault still sealed
 ```
 
@@ -66,7 +67,8 @@ mesh seal, mesh reboot         MESH guard armed at round 31 baseline=[[52, 52]]
 | untouched, short runs | 280 | 51 – 53 |
 | untouched, 7 min watch | 20,000 | 52 – 54 (slow thermal drift, no alarm) ([log](docs/silicon/watch-clean-20000.txt)) |
 | untouched, final firmware, 10 min watch | 30,000 | 51 – 53, no alarm, vault still sealed ([log](docs/silicon/watch-clean-30000-final.txt)) |
-| untouched, guard armed at boot, overnight (9 h 53 min) | 1,776,000 | 51 – 54 all night, one 55 in the last 3,000-round window; 0 suspects ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)) |
+| untouched, guard armed at boot, overnight (10 h 23 min) | 1,869,000 | 51 – 54, 0 suspects; one 55 at 09:35 was a hand reaching past the board, still under the alarm ([log](docs/silicon/guard-boot-touch-zeroize-overnight-soak.txt)) |
+| unplugged and replugged, vault sealed | — | guard re-armed by itself 3 s after boot ([log](docs/silicon/replug-rearm-and-staple-attempts.txt)) |
 | fingertip resting on PB1 + neighbouring GND | 40 | 121 – 302 |
 | fingertip edge on PB1 + GND (the zeroize run) | — | 56 – 57 |
 | plastic stylus tip / printed label only | — | no change (insulators) |
@@ -189,7 +191,7 @@ let guard = MeshGuard::spawn(cfg, MyHooks::default()); // GuardHooks: start / ch
 | `docs/silicon/` | console logs from the runs on the Dabao |
 | `video/` | the explainer video as code (Remotion: React + SVG, rendered headless) |
 | `patches/bio-sim-driven-cosim.patch` | bio-sim improvements needed for co-simulation (below) |
-| `firmware/SHA256SUMS` | hashes of the mesh-enabled Dabao image |
+| `firmware/SHA256SUMS` | hashes of the tested Dabao images (the `.uf2` files are GitHub release assets) |
 
 The Xous side is a patch series against xous-core
 (`patches/xous-core/`, base recorded in `BASE`): a `bio-lib` driver
@@ -233,7 +235,11 @@ cargo xtask dabao dabao-console             # target/riscv32imac-unknown-xous-el
 ```
 
 Plug the Dabao in (it starts in boot1 and mounts a `BAOCHIP` drive) and run
-`tools/flash.sh` (copies the three `.uf2` in order, boots, checks `ver xous`).
+`tools/flash.sh <xous-core>/target/riscv32imac-unknown-xous-elf/release`
+(copies the three `.uf2` in order, boots, checks `ver xous`). To skip the
+build, download the tested images from this repo's GitHub release into
+`firmware/` and run `tools/flash.sh`: it checks them against
+`firmware/SHA256SUMS` first.
 **A developer-signed image runs only in developer mode, and entering
 developer mode erases the chip's factory secrets:** test secrets only.
 
@@ -302,10 +308,17 @@ mesh reboot           # back to boot1 for reflashing, no button needed
   total drift from enrollment.
 - On silicon the touch margin on a bare pad is small for a light touch (56–57
   vs a 52–54 baseline; the alarm threshold is tracked baseline + 3, and the
-  overnight soak's highest reading, 55, sat one count under it). A real deployment puts a guard trace or enclosure foil
-  on the pad, which is what the loop mesh and the demo rig do.
+  overnight soak never read above 54 untouched). A real deployment puts a
+  guard trace or enclosure foil on the pad, which is what the loop mesh and
+  the demo rig do.
+- The guard also caught hands working near the pad: it zeroized while a staple
+  was being fitted into PB2/PB3 next to it. That is the intended behaviour for
+  a tamper mesh, and the reason to reseal after any handling.
 - The wired loop mesh is validated in co-simulation; on silicon only the bare
-  pad has been run so far (the board has no headers until the demo call).
+  pad has run cleanly. A staple through PB2/PB3 (no headers, no solder) made
+  only intermittent contact: the scan read it as an open loop on ~half the
+  rounds, which is what the static check should do with a loose wire.
+  A soldered loop is the next silicon test.
 - A bridge is modelled as wired-AND; a real short between two push-pull
   drivers is a contention level that may read either way, which the random
   challenge still catches on the rounds where the two lines disagree.
@@ -315,4 +328,14 @@ mesh reboot           # back to boot1 for reflashing, no button needed
   can power-cycle the board gets that window on every boot.
 - The on-die mesh status is not yet read from Xous (its CSR is only touched
   in boot code today).
+- The Dabao's USB console stalled after bursts of output. We worked around it
+  (quiet logging, scan summaries, one persistent session via
+  `tools/dabao_bridge.py`) rather than root-causing it in the Xous USB stack.
+- `mesh watch` (foreground, per-round printout) still has its own probe loop
+  next to the guard's; it shares the detector and the tamper response but
+  should become a foreground `MeshGuard`.
+- The Python detector (simulation) and the Rust one (silicon) are kept in step
+  by hand and differ in two details: Python enrolls over 16 rounds and counts
+  timeouts as samples; Rust enrolls over 32 and skips them. Shared recorded
+  test vectors run by both are the systematic fix.
 

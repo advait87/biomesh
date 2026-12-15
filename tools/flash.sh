@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Flash the mesh-enabled Xous image onto a Dabao sitting in its boot1 bootloader.
 #
-#   tools/flash.sh [firmware-dir]        (default: firmware/)
+#   tools/flash.sh [firmware-dir]
+#
+# firmware-dir holds loader.uf2, xous.uf2 and apps.uf2: either your own build
+# (<xous-core>/target/riscv32imac-unknown-xous-elf/release) or the tested
+# images from this repo's GitHub release, unpacked into firmware/ (the default).
 #
 # Plug the Dabao in (it enters boot1 and mounts a BAOCHIP drive), then run this.
-# It verifies hashes, copies loader/xous/apps .uf2 in order, syncs, tells boot1
-# to boot, and waits for the Xous console to answer `ver xous`.
+# It checks hashes when the directory has a SHA256SUMS (the release images do;
+# a fresh build won't match them), copies the .uf2 files in order, syncs, tells
+# boot1 to boot, and waits for the Xous console to answer `ver xous`.
 #
 # WARNING: a developer-signed image runs only in developer mode; entering
 # developer mode erases the chip's factory secrets. Test secrets only.
@@ -15,7 +20,14 @@ FW="${1:-$HERE/firmware}"
 VOL="${BAOCHIP_VOLUME:-/Volumes/BAOCHIP}"
 PY="${PYTHON:-python3}"
 
-(cd "$FW" && shasum -a 256 -c SHA256SUMS)
+for f in loader.uf2 xous.uf2 apps.uf2; do
+    [ -f "$FW/$f" ] || { echo "missing $FW/$f (build it, or download the release images)" >&2; exit 1; }
+done
+if [ -f "$FW/SHA256SUMS" ]; then
+    (cd "$FW" && shasum -a 256 -c SHA256SUMS)
+else
+    echo "no SHA256SUMS in $FW: flashing without a hash check"
+fi
 
 wait_for() { # wait_for <test-expr> <what> <seconds>
     for _ in $(seq 1 $(( $3 * 4 ))); do eval "$1" && return 0; sleep 0.25; done

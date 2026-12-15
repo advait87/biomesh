@@ -33,8 +33,10 @@ and writes a tamper log that survives reboots and reflashing.
 Both. On a Dabao, the guard armed itself at boot over a sealed secret, and a
 fingertip on the PB1 pad went suspect → TAMPER → ZEROIZED; the tamper log
 survives reboots and reflashing. Resealed and left untouched overnight, the
-boot-armed guard ran 1,776,000 rounds (9 h 53 min) with 0 suspects and 0 false
-alarms (pad read 51–55 counts; logs in docs/silicon). The wired-loop mesh is validated by co-simulating the
+boot-armed guard ran 1,869,000 rounds (10 h 23 min) with 0 suspects and 0 false
+alarms (pad read 51–54 counts; logs in docs/silicon). Unplugged and replugged,
+it re-armed by itself. The detector and guard are also a library other Xous
+apps can use (docs/SDK.md). The wired-loop mesh is validated by co-simulating the
 unmodified BIO RTL in bio-sim against a physical model of the wires: probe,
 bypass, cut, shorts, bridge and replay are each detected 20/20 across five
 random meshes, almost always in two rounds (~10 µs of BIO time), with 0 false
@@ -91,4 +93,4 @@ board touch → zeroize, then the wired-loop mesh with cut / short / bypass /
 probe attacks.
 
 **Video**
-(link) — script in docs/VIDEO.md.
+(link) — the video is code: video/ (Remotion), narration in video/NARRATION.md.

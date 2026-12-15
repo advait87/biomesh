@@ -144,8 +144,8 @@ const CONSOLE: {at: number; s: string; c?: string}[] = [
   {at: 18.2, s: 'MESH ZEROIZED vault EMPTY | tamper events 2', c: C.bad},
   {at: 20.6, s: '> mesh seal · mesh reboot', c: C.text},
   {at: 21.4, s: 'MESH guard armed at round 31 baseline=[[52, 52]]', c: C.mesh},
-  {at: 22.4, s: '-- untouched overnight, 9 h 53 min --', c: C.dim},
-  {at: 23.2, s: 'MESH guard round 1776000 window min=[51] max=[55] tracked=[52]', c: C.dim},
+  {at: 22.4, s: '-- untouched overnight, 10 h 23 min --', c: C.dim},
+  {at: 23.2, s: 'MESH guard round 1869000 window min=[52] max=[52] tracked=[52]', c: C.dim},
   {at: 24.0, s: '0 suspects · 0 false alarms · vault still sealed', c: C.good},
 ];
 
@@ -166,7 +166,7 @@ export const Silicon: React.FC<{captions: boolean}> = ({captions}) => {
         {at: sec(5.5), text: 'The BIO discharges the PB1 pad and releases it. The pad’s own rising edge clocks the core, so the edge is timestamped to the cycle.'},
         {at: sec(11), text: 'With a secret sealed, a guard arms itself at every boot and leaves the console free. Untouched, the pad reads 52 counts, round after round.'},
         {at: sec(15.5), text: 'A fingertip across PB1 and ground: suspect, tamper, zeroized.'},
-        {at: sec(20.5), text: 'Resealed and rebooted, it re-armed on its own, then ran 1.7 million rounds overnight with no false alarm.'},
+        {at: sec(20.5), text: 'Resealed and rebooted, it re-armed on its own, then ran 1.8 million rounds overnight with no false alarm.'},
       ]}
     >
       <Svg>

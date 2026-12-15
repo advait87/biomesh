@@ -38,14 +38,15 @@ const HEARTBEAT_ROUNDS: u32 = 3000;
 /// guard at boot: let USB, keystore and the HAL settle before enrolling
 const BOOT_ARM_DELAY_MS: usize = 3000;
 
+/// Key check value: the first 4 bytes of a domain-separated SHA-256 of the
+/// secret. Enough to show "same secret / different secret / gone" without
+/// printing anything derived from the key by a non-cryptographic function.
 fn fingerprint(data: &[u8; 32]) -> u32 {
-    // FNV-1a: enough to show "same secret / different secret / gone"
-    let mut h: u32 = 0x811c_9dc5;
-    for b in data {
-        h ^= *b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"biomesh vault key check value");
+    h.update(data);
+    u32::from_be_bytes(h.finalize()[0..4].try_into().unwrap())
 }
 
 fn is_empty_key(k: &[u8; 32]) -> bool { k.iter().all(|&b| b == 0) || k.iter().all(|&b| b == 0xFF) }
@@ -75,9 +76,19 @@ fn vault_status(ks: &keystore::Keystore) -> String {
     }
 }
 
-fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) {
-    // overwrite the secret first, then record the evidence
-    ks.write_app_key(VAULT_SLOT, &[0u8; 32]).ok();
+/// `line` value logged when no single line is to blame (NoReport, ChallengeFailed)
+const LINE_NONE: usize = 0xFF;
+
+fn slot_empty(ks: &keystore::Keystore, slot: usize) -> bool {
+    matches!(ks.read_app_key(slot), Ok(k) if is_empty_key(&k))
+}
+
+/// The tamper response, shared by the guard and `watch`: overwrite the secret,
+/// read it back to prove it is gone (retrying a failed write), then append the
+/// event to the persistent log. Returns whether the wipe was verified.
+fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) -> bool {
+    let wiped =
+        (0..3).any(|_| ks.write_app_key(VAULT_SLOT, &[0u8; 32]).is_ok() && slot_empty(ks, VAULT_SLOT));
     let old = ks.read_app_key(LOG_SLOT).unwrap_or([0u8; 32]);
     let magic = u32::from_le_bytes(old[0..4].try_into().unwrap());
     let count = if magic == LOG_MAGIC { u32::from_le_bytes(old[4..8].try_into().unwrap()) } else { 0 };
@@ -87,7 +98,15 @@ fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) {
     log[8] = line as u8;
     log[9] = why as u8;
     log[12..16].copy_from_slice(&round.to_le_bytes());
-    ks.write_app_key(LOG_SLOT, &log).ok();
+    if ks.write_app_key(LOG_SLOT, &log).is_err() {
+        log::error!("MESH tamper log write failed");
+    }
+    if wiped {
+        log::info!("MESH ZEROIZED {}", vault_status(ks));
+    } else {
+        log::error!("MESH ZEROIZE FAILED: slot {} not verified empty | {}", VAULT_SLOT, vault_status(ks));
+    }
+    wiped
 }
 
 /// The console's guard: a `MeshGuard` whose hooks protect the RRAM vault.
@@ -162,7 +181,9 @@ impl GuardHooks for VaultHooks {
         Ok(())
     }
 
-    fn challenge(&mut self) -> u32 { self.trng.as_ref().and_then(|t| t.get_u32().ok()).unwrap_or(0) }
+    fn challenge(&mut self) -> Result<u32, String> {
+        self.trng.as_ref().ok_or("no TRNG")?.get_u32().map_err(|e| format!("TRNG: {:?}", e))
+    }
 
     fn event(&mut self, ev: &GuardEvent) {
         let Some(ks) = self.ks.as_ref() else { return };
@@ -195,8 +216,7 @@ impl GuardHooks for VaultHooks {
                 } else {
                     log::info!("MESH TAMPER reason={:?}", reason);
                 }
-                zeroize(ks, line.unwrap_or(0xFF), *reason, *round);
-                log::info!("MESH ZEROIZED {}", vault_status(ks));
+                zeroize(ks, line.unwrap_or(LINE_NONE), *reason, *round);
             }
             GuardEvent::Stopped { round, state } => log::info!("MESH guard stopped after {} rounds: {}", round, state),
         }
@@ -407,7 +427,18 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                 let mut policy = Detector::new(&self.cfg);
                 let mut k = 0u32;
                 while k < rounds {
-                    let challenge = env.trng.get_u32().unwrap_or(0);
+                    let challenge = match env.trng.get_u32() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            // never probe with a predictable word: fail secure
+                            log::info!("MESH no challenge from TRNG: {:?}", e);
+                            if watch && policy.armed() {
+                                log::info!("MESH TAMPER reason=ChallengeFailed");
+                                zeroize(self.ks(env), LINE_NONE, Reason::ChallengeFailed, k);
+                            }
+                            break;
+                        }
+                    };
                     let r = match mesh.round(challenge, std::time::Duration::from_millis(50)) {
                         Ok(r) => r,
                         Err(e) => {
@@ -415,9 +446,8 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                             // low) stalls the BIO: no report is itself a tamper.
                             log::info!("MESH no report from BIO: {:?}", e);
                             if watch && policy.armed() {
-                                zeroize(self.ks(env), 0xFF, Reason::NoReport, k);
                                 log::info!("MESH TAMPER reason=NoReport");
-                                log::info!("MESH ZEROIZED {}", self.vault_status(env));
+                                zeroize(self.ks(env), LINE_NONE, Reason::NoReport, k);
                             }
                             break;
                         }
@@ -466,7 +496,6 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
                     }
                     if let Some(f) = confirmed.copied() {
                         zeroize(self.ks(env), f.line, f.reason, k);
-                        log::info!("MESH ZEROIZED {}", self.vault_status(env));
                         break;
                     }
                     k += 1;

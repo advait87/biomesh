@@ -1,7 +1,7 @@
 From 57bceb6865dac9a9ec5cc370bd7d8e7178498803 Mon Sep 17 00:00:00 2001
 From: Advait <advaitandhale87@gmail.com>
 Date: Mon, 14 Dec 2026 00:19:43 +0530
-Subject: [PATCH 01/10] bio-lib: BIO active tamper mesh driver; dabao-console:
+Subject: [PATCH 01/11] bio-lib: BIO active tamper mesh driver; dabao-console:
  mesh command with RRAM vault zeroize
 
 ---

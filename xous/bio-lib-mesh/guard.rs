@@ -26,7 +26,9 @@
 //!         self.keys = Some(MyKeyStore::new(&xns));
 //!         Ok(())
 //!     }
-//!     fn challenge(&mut self) -> u32 { self.trng.as_ref().unwrap().get_u32().unwrap_or(0) }
+//!     fn challenge(&mut self) -> Result<u32, String> {
+//!         self.trng.as_ref().unwrap().get_u32().map_err(|e| format!("{:?}", e))
+//!     }
 //!     fn event(&mut self, ev: &GuardEvent) {
 //!         if let GuardEvent::Tamper { .. } = ev {
 //!             self.keys.as_ref().unwrap().wipe();
@@ -59,6 +61,9 @@ pub enum Reason {
     FastEdge = 4,
     /// the BIO core stopped answering (e.g. a pad held low stalls edge capture)
     NoReport = 5,
+    /// no fresh challenge (TRNG failure): the static check would be replayable,
+    /// so the guard fails secure instead of probing with a predictable word
+    ChallengeFailed = 6,
 }
 
 /// One flagged line in one round.
@@ -151,7 +156,7 @@ impl Detector {
             confirm: cfg.confirm,
             samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
             base: None,
-            track: vec![[0, 0]; n],
+            track: Vec::new(),
             strikes: vec![0; n],
         };
         // the first single-pin line is timed by hardware edge capture: no
@@ -201,14 +206,10 @@ impl Detector {
                         })
                         .collect(),
                 );
+                // the drift tracker starts at the enrolled baseline
+                self.track = self.base.as_ref().unwrap().iter().map(|b| [b[0] * 64, b[1] * 64]).collect();
             }
             return Vec::new();
-        }
-        if self.track[0] == [0, 0] {
-            let base = self.base.as_ref().unwrap();
-            for i in 0..n {
-                self.track[i] = [base[i][0] * 64, base[i][1] * 64];
-            }
         }
         let mut out = Vec::new();
         for i in 0..n {
@@ -255,8 +256,8 @@ pub enum GuardEvent<'a> {
     Suspect { round: u32, report: &'a MeshReport, findings: &'a [Finding] },
     /// per-line min/max delay over the last `heartbeat_rounds` rounds
     Heartbeat { round: u32, min: &'a [u32], max: &'a [u32], tracked: Vec<u32> },
-    /// confirmed tamper: wipe now. `line` is None for [`Reason::NoReport`]. The
-    /// guard stops after this event.
+    /// confirmed tamper: wipe now. `line` is None for [`Reason::NoReport`] and
+    /// [`Reason::ChallengeFailed`]. The guard stops after this event.
     Tamper { round: u32, line: Option<usize>, reason: Reason, report: Option<&'a MeshReport> },
     /// the guard thread is exiting (disarmed, tampered, failed or refused to start)
     Stopped { round: u32, state: &'a str },
@@ -269,8 +270,10 @@ pub trait GuardHooks: Send + 'static {
     /// `Err(state)` to exit without arming, e.g. when there is nothing to guard.
     fn start(&mut self) -> Result<(), String> { Ok(()) }
     /// A fresh challenge word per round. Use the TRNG: a predictable challenge
-    /// lets a recorded response be replayed into a cut line.
-    fn challenge(&mut self) -> u32;
+    /// lets a recorded response be replayed into a cut line. An `Err` stops the
+    /// guard; once armed it is reported as a `Tamper` with
+    /// [`Reason::ChallengeFailed`] (fail secure).
+    fn challenge(&mut self) -> Result<u32, String>;
     /// Every [`GuardEvent`]. Act on `Tamper`; the rest is for logging/UI.
     fn event(&mut self, ev: &GuardEvent);
 }
@@ -377,7 +380,23 @@ fn run<H: GuardHooks>(cfg: GuardConfig, mut hooks: H, stop: Arc<AtomicBool>, sta
             finish(&mut hooks, k, "disarmed".to_string());
             return;
         }
-        let challenge = hooks.challenge();
+        let challenge = match hooks.challenge() {
+            Ok(c) => c,
+            Err(e) => {
+                if det.armed() {
+                    hooks.event(&GuardEvent::Tamper {
+                        round: k,
+                        line: None,
+                        reason: Reason::ChallengeFailed,
+                        report: None,
+                    });
+                    finish(&mut hooks, k, format!("TAMPER ChallengeFailed at round {} ({})", k, e));
+                } else {
+                    finish(&mut hooks, k, format!("no challenge during enrollment: {}", e));
+                }
+                return;
+            }
+        };
         let r = match mesh.round(challenge, Duration::from_millis(50)) {
             Ok(r) => r,
             Err(e) => {

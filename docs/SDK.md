@@ -43,8 +43,11 @@ impl GuardHooks for MyHooks {
     }
 
     // A fresh word per round. Use the TRNG: a predictable challenge lets a
-    // recorded response be replayed into a cut line.
-    fn challenge(&mut self) -> u32 { self.trng.as_ref().unwrap().get_u32().unwrap_or(0) }
+    // recorded response be replayed into a cut line. Never substitute a
+    // constant on failure: return Err and the guard fails secure.
+    fn challenge(&mut self) -> Result<u32, String> {
+        self.trng.as_ref().unwrap().get_u32().map_err(|e| format!("{:?}", e))
+    }
 
     fn event(&mut self, ev: &GuardEvent) {
         match ev {
@@ -81,11 +84,16 @@ slot 201.
 | `Armed { round, baseline }` | fingerprint enrolled (~32 rounds) | log / UI |
 | `Suspect { round, report, findings }` | anomaly that has not confirmed | log |
 | `Heartbeat { round, min, max, tracked }` | every `heartbeat_rounds` | log (soak evidence) |
-| `Tamper { round, line, reason, report }` | confirmed: same line flagged on `confirm` consecutive rounds, or the BIO stopped answering (`line: None`, `Reason::NoReport`) | **wipe** |
+| `Tamper { round, line, reason, report }` | confirmed: same line flagged on `confirm` consecutive rounds; or, with `line: None`, the BIO stopped answering (`NoReport`) or `challenge()` failed while armed (`ChallengeFailed`) | **wipe** |
 | `Stopped { round, state }` | thread exits: disarmed, tampered, init failed, or `start` returned `Err` | log |
 
 `Reason` values are stable (`StaticMismatch = 1`, `NoEdge = 2`, `SlowEdge = 3`,
-`FastEdge = 4`, `NoReport = 5`), so you can store them in a persistent log.
+`FastEdge = 4`, `NoReport = 5`, `ChallengeFailed = 6`), so you can store them
+in a persistent log.
+
+**Verify the wipe.** Read the secret back after overwriting it and report a
+failure loudly; the console's `zeroize` retries the write and logs
+`ZEROIZE FAILED` if the slot does not read back empty.
 
 ## Configuration
 

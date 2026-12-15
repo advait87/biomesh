@@ -1,7 +1,7 @@
 From 0d0427dc0477a7981f958c4c5b2e4167c8d2976e Mon Sep 17 00:00:00 2001
 From: Advait <advaitandhale87@gmail.com>
 Date: Wed, 16 Dec 2026 00:55:58 +0530
-Subject: [PATCH 10/10] bio-lib mesh: reusable Detector + MeshGuard API;
+Subject: [PATCH 10/11] bio-lib mesh: reusable Detector + MeshGuard API;
  console guard built on it
 
 Moves the tamper detector and the background guard thread out of the

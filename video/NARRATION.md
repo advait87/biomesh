@@ -52,7 +52,7 @@ Scene start times: title 0:00 (6 s, silent) then as below. Each line starts at i
 - + 5.5s  The BIO discharges the PB1 pad and releases it. The pad’s own rising edge clocks the core, so the edge is timestamped to the cycle.
 - +11.0s  With a secret sealed, a guard arms itself at every boot and leaves the console free. Untouched, the pad reads 52 counts, round after round.
 - +15.5s  A fingertip across PB1 and ground: suspect, tamper, zeroized.
-- +20.5s  Resealed and rebooted, it re-armed on its own, then ran 1.7 million rounds overnight with no false alarm.
+- +20.5s  Resealed and rebooted, it re-armed on its own, then ran 1.8 million rounds overnight with no false alarm.
 
 ## Findings — starts 2:28
 

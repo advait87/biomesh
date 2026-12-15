@@ -1,0 +1,274 @@
+From aa4f5289be0dcaca12d083b5706c2d15039b2493 Mon Sep 17 00:00:00 2001
+From: Advait <advaitandhale87@gmail.com>
+Date: Wed, 16 Dec 2026 03:03:51 +0530
+Subject: [PATCH 11/11] mesh: fail secure on TRNG failure, verified zeroize,
+ SHA-256 key check value
+
+- GuardHooks::challenge returns Result; a failed challenge while armed is a
+  Tamper with Reason::ChallengeFailed instead of probing with a constant
+- zeroize retries the overwrite, reads the slot back and logs
+  ZEROIZE FAILED if it is not empty; guard and watch share it
+- vault fingerprint is a domain-separated SHA-256 key check value
+- Detector initialises its drift tracker when enrollment completes
+---
+ Cargo.lock                                |  1 +
+ apps-dabao/dabao-console/Cargo.toml       |  1 +
+ apps-dabao/dabao-console/src/cmds/mesh.rs | 65 ++++++++++++++++-------
+ libs/bio-lib/src/c/mesh/guard.rs          | 45 +++++++++++-----
+ 4 files changed, 81 insertions(+), 31 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2cba357d7..a990aef8e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1965,6 +1965,7 @@ dependencies = [
+  "log",
+  "num-derive 0.4.2",
+  "num-traits",
++ "sha2 0.10.8",
+  "usb-bao1x",
+  "utralib 0.1.27",
+  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+diff --git a/apps-dabao/dabao-console/Cargo.toml b/apps-dabao/dabao-console/Cargo.toml
+index 47acac9e0..d4fb3aac4 100644
+--- a/apps-dabao/dabao-console/Cargo.toml
++++ b/apps-dabao/dabao-console/Cargo.toml
+@@ -7,6 +7,7 @@ edition = "2021"
+ utralib = { version = "0.1.27", optional = true, default-features = false }
+ xous-names = { package = "xous-api-names", version = "0.9.73" }
+ ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
++sha2 = { version = "0.10.8" }
+ xous = "0.9.71"
+ log-server = { package = "xous-api-log", version = "0.1.71" }
+ log = "0.4.14"
+diff --git a/apps-dabao/dabao-console/src/cmds/mesh.rs b/apps-dabao/dabao-console/src/cmds/mesh.rs
+index b15241558..25597b286 100644
+--- a/apps-dabao/dabao-console/src/cmds/mesh.rs
++++ b/apps-dabao/dabao-console/src/cmds/mesh.rs
+@@ -38,14 +38,15 @@ const HEARTBEAT_ROUNDS: u32 = 3000;
+ /// guard at boot: let USB, keystore and the HAL settle before enrolling
+ const BOOT_ARM_DELAY_MS: usize = 3000;
+ 
++/// Key check value: the first 4 bytes of a domain-separated SHA-256 of the
++/// secret. Enough to show "same secret / different secret / gone" without
++/// printing anything derived from the key by a non-cryptographic function.
+ fn fingerprint(data: &[u8; 32]) -> u32 {
+-    // FNV-1a: enough to show "same secret / different secret / gone"
+-    let mut h: u32 = 0x811c_9dc5;
+-    for b in data {
+-        h ^= *b as u32;
+-        h = h.wrapping_mul(0x0100_0193);
+-    }
+-    h
++    use sha2::{Digest, Sha256};
++    let mut h = Sha256::new();
++    h.update(b"biomesh vault key check value");
++    h.update(data);
++    u32::from_be_bytes(h.finalize()[0..4].try_into().unwrap())
+ }
+ 
+ fn is_empty_key(k: &[u8; 32]) -> bool { k.iter().all(|&b| b == 0) || k.iter().all(|&b| b == 0xFF) }
+@@ -75,9 +76,19 @@ fn vault_status(ks: &keystore::Keystore) -> String {
+     }
+ }
+ 
+-fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) {
+-    // overwrite the secret first, then record the evidence
+-    ks.write_app_key(VAULT_SLOT, &[0u8; 32]).ok();
++/// `line` value logged when no single line is to blame (NoReport, ChallengeFailed)
++const LINE_NONE: usize = 0xFF;
++
++fn slot_empty(ks: &keystore::Keystore, slot: usize) -> bool {
++    matches!(ks.read_app_key(slot), Ok(k) if is_empty_key(&k))
++}
++
++/// The tamper response, shared by the guard and `watch`: overwrite the secret,
++/// read it back to prove it is gone (retrying a failed write), then append the
++/// event to the persistent log. Returns whether the wipe was verified.
++fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) -> bool {
++    let wiped =
++        (0..3).any(|_| ks.write_app_key(VAULT_SLOT, &[0u8; 32]).is_ok() && slot_empty(ks, VAULT_SLOT));
+     let old = ks.read_app_key(LOG_SLOT).unwrap_or([0u8; 32]);
+     let magic = u32::from_le_bytes(old[0..4].try_into().unwrap());
+     let count = if magic == LOG_MAGIC { u32::from_le_bytes(old[4..8].try_into().unwrap()) } else { 0 };
+@@ -87,7 +98,15 @@ fn zeroize(ks: &keystore::Keystore, line: usize, why: Reason, round: u32) {
+     log[8] = line as u8;
+     log[9] = why as u8;
+     log[12..16].copy_from_slice(&round.to_le_bytes());
+-    ks.write_app_key(LOG_SLOT, &log).ok();
++    if ks.write_app_key(LOG_SLOT, &log).is_err() {
++        log::error!("MESH tamper log write failed");
++    }
++    if wiped {
++        log::info!("MESH ZEROIZED {}", vault_status(ks));
++    } else {
++        log::error!("MESH ZEROIZE FAILED: slot {} not verified empty | {}", VAULT_SLOT, vault_status(ks));
++    }
++    wiped
+ }
+ 
+ /// The console's guard: a `MeshGuard` whose hooks protect the RRAM vault.
+@@ -162,7 +181,9 @@ impl GuardHooks for VaultHooks {
+         Ok(())
+     }
+ 
+-    fn challenge(&mut self) -> u32 { self.trng.as_ref().and_then(|t| t.get_u32().ok()).unwrap_or(0) }
++    fn challenge(&mut self) -> Result<u32, String> {
++        self.trng.as_ref().ok_or("no TRNG")?.get_u32().map_err(|e| format!("TRNG: {:?}", e))
++    }
+ 
+     fn event(&mut self, ev: &GuardEvent) {
+         let Some(ks) = self.ks.as_ref() else { return };
+@@ -195,8 +216,7 @@ impl GuardHooks for VaultHooks {
+                 } else {
+                     log::info!("MESH TAMPER reason={:?}", reason);
+                 }
+-                zeroize(ks, line.unwrap_or(0xFF), *reason, *round);
+-                log::info!("MESH ZEROIZED {}", vault_status(ks));
++                zeroize(ks, line.unwrap_or(LINE_NONE), *reason, *round);
+             }
+             GuardEvent::Stopped { round, state } => log::info!("MESH guard stopped after {} rounds: {}", round, state),
+         }
+@@ -407,7 +427,18 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                 let mut policy = Detector::new(&self.cfg);
+                 let mut k = 0u32;
+                 while k < rounds {
+-                    let challenge = env.trng.get_u32().unwrap_or(0);
++                    let challenge = match env.trng.get_u32() {
++                        Ok(c) => c,
++                        Err(e) => {
++                            // never probe with a predictable word: fail secure
++                            log::info!("MESH no challenge from TRNG: {:?}", e);
++                            if watch && policy.armed() {
++                                log::info!("MESH TAMPER reason=ChallengeFailed");
++                                zeroize(self.ks(env), LINE_NONE, Reason::ChallengeFailed, k);
++                            }
++                            break;
++                        }
++                    };
+                     let r = match mesh.round(challenge, std::time::Duration::from_millis(50)) {
+                         Ok(r) => r,
+                         Err(e) => {
+@@ -415,9 +446,8 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                             // low) stalls the BIO: no report is itself a tamper.
+                             log::info!("MESH no report from BIO: {:?}", e);
+                             if watch && policy.armed() {
+-                                zeroize(self.ks(env), 0xFF, Reason::NoReport, k);
+                                 log::info!("MESH TAMPER reason=NoReport");
+-                                log::info!("MESH ZEROIZED {}", self.vault_status(env));
++                                zeroize(self.ks(env), LINE_NONE, Reason::NoReport, k);
+                             }
+                             break;
+                         }
+@@ -466,7 +496,6 @@ impl<'a> ShellCmdApi<'a> for MeshCmd {
+                     }
+                     if let Some(f) = confirmed.copied() {
+                         zeroize(self.ks(env), f.line, f.reason, k);
+-                        log::info!("MESH ZEROIZED {}", self.vault_status(env));
+                         break;
+                     }
+                     k += 1;
+diff --git a/libs/bio-lib/src/c/mesh/guard.rs b/libs/bio-lib/src/c/mesh/guard.rs
+index 00fc430c4..282e4e286 100644
+--- a/libs/bio-lib/src/c/mesh/guard.rs
++++ b/libs/bio-lib/src/c/mesh/guard.rs
+@@ -26,7 +26,9 @@
+ //!         self.keys = Some(MyKeyStore::new(&xns));
+ //!         Ok(())
+ //!     }
+-//!     fn challenge(&mut self) -> u32 { self.trng.as_ref().unwrap().get_u32().unwrap_or(0) }
++//!     fn challenge(&mut self) -> Result<u32, String> {
++//!         self.trng.as_ref().unwrap().get_u32().map_err(|e| format!("{:?}", e))
++//!     }
+ //!     fn event(&mut self, ev: &GuardEvent) {
+ //!         if let GuardEvent::Tamper { .. } = ev {
+ //!             self.keys.as_ref().unwrap().wipe();
+@@ -59,6 +61,9 @@ pub enum Reason {
+     FastEdge = 4,
+     /// the BIO core stopped answering (e.g. a pad held low stalls edge capture)
+     NoReport = 5,
++    /// no fresh challenge (TRNG failure): the static check would be replayable,
++    /// so the guard fails secure instead of probing with a predictable word
++    ChallengeFailed = 6,
+ }
+ 
+ /// One flagged line in one round.
+@@ -151,7 +156,7 @@ impl Detector {
+             confirm: cfg.confirm,
+             samples: (0..n).map(|_| [Vec::new(), Vec::new()]).collect(),
+             base: None,
+-            track: vec![[0, 0]; n],
++            track: Vec::new(),
+             strikes: vec![0; n],
+         };
+         // the first single-pin line is timed by hardware edge capture: no
+@@ -201,15 +206,11 @@ impl Detector {
+                         })
+                         .collect(),
+                 );
++                // the drift tracker starts at the enrolled baseline
++                self.track = self.base.as_ref().unwrap().iter().map(|b| [b[0] * 64, b[1] * 64]).collect();
+             }
+             return Vec::new();
+         }
+-        if self.track[0] == [0, 0] {
+-            let base = self.base.as_ref().unwrap();
+-            for i in 0..n {
+-                self.track[i] = [base[i][0] * 64, base[i][1] * 64];
+-            }
+-        }
+         let mut out = Vec::new();
+         for i in 0..n {
+             let e = ((r.edges >> i) & 1) as usize;
+@@ -255,8 +256,8 @@ pub enum GuardEvent<'a> {
+     Suspect { round: u32, report: &'a MeshReport, findings: &'a [Finding] },
+     /// per-line min/max delay over the last `heartbeat_rounds` rounds
+     Heartbeat { round: u32, min: &'a [u32], max: &'a [u32], tracked: Vec<u32> },
+-    /// confirmed tamper: wipe now. `line` is None for [`Reason::NoReport`]. The
+-    /// guard stops after this event.
++    /// confirmed tamper: wipe now. `line` is None for [`Reason::NoReport`] and
++    /// [`Reason::ChallengeFailed`]. The guard stops after this event.
+     Tamper { round: u32, line: Option<usize>, reason: Reason, report: Option<&'a MeshReport> },
+     /// the guard thread is exiting (disarmed, tampered, failed or refused to start)
+     Stopped { round: u32, state: &'a str },
+@@ -269,8 +270,10 @@ pub trait GuardHooks: Send + 'static {
+     /// `Err(state)` to exit without arming, e.g. when there is nothing to guard.
+     fn start(&mut self) -> Result<(), String> { Ok(()) }
+     /// A fresh challenge word per round. Use the TRNG: a predictable challenge
+-    /// lets a recorded response be replayed into a cut line.
+-    fn challenge(&mut self) -> u32;
++    /// lets a recorded response be replayed into a cut line. An `Err` stops the
++    /// guard; once armed it is reported as a `Tamper` with
++    /// [`Reason::ChallengeFailed`] (fail secure).
++    fn challenge(&mut self) -> Result<u32, String>;
+     /// Every [`GuardEvent`]. Act on `Tamper`; the rest is for logging/UI.
+     fn event(&mut self, ev: &GuardEvent);
+ }
+@@ -377,7 +380,23 @@ fn run<H: GuardHooks>(cfg: GuardConfig, mut hooks: H, stop: Arc<AtomicBool>, sta
+             finish(&mut hooks, k, "disarmed".to_string());
+             return;
+         }
+-        let challenge = hooks.challenge();
++        let challenge = match hooks.challenge() {
++            Ok(c) => c,
++            Err(e) => {
++                if det.armed() {
++                    hooks.event(&GuardEvent::Tamper {
++                        round: k,
++                        line: None,
++                        reason: Reason::ChallengeFailed,
++                        report: None,
++                    });
++                    finish(&mut hooks, k, format!("TAMPER ChallengeFailed at round {} ({})", k, e));
++                } else {
++                    finish(&mut hooks, k, format!("no challenge during enrollment: {}", e));
++                }
++                return;
++            }
++        };
+         let r = match mesh.round(challenge, Duration::from_millis(50)) {
+             Ok(r) => r,
+             Err(e) => {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,130 @@
+
+[bridge 13:48:26] connected /dev/cu.usbmodemWKMTW71
+
+[bridge 13:58:55] send: boot
+
+[bridge 13:58:57] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 13:58:57] connected /dev/cu.usbmodemWKMTW73
+INFO:dabao_console::cmds::mesh: MESH guard start (boot) lines=[MeshLine { drive: 1, sense: 1 }] tol=10%/24 pad=3 | vault SEALED fp=9358223c | tamper events 2 (last: line 0 reason 3 round 33403) (apps-dabao/dabao-console/src/cmds/mesh.rs:358)
+INFO:dabao_console::cmds::mesh: MESH guard armed at round 31 baseline=[[52, 52]] (apps-dabao/dabao-console/src/cmds/mesh.rs:402)
+
+[bridge 13:59:01] send: mesh status
+mesh status[console] mesh status
+vault SEALED fp=9358223c | tamper events 2 (last: line 0 reason 3 round 33403)
+guard RUNNING (armed) round 107, armed at boot
+  baseline=[[52, 52]] | armed 76 rounds: min=[51] max=[52] | suspects 0
+
+[console] 
+
+INFO:dabao_console::cmds::mesh: MESH guard round 3000 window min=[50] max=[53] tracked=[52] (apps-dabao/dabao-console/src/cmds/mesh.rs:434)
+INFO:dabao_console::cmds::mesh: MESH guard round 6000 window min=[51] max=[53] tracked=[52] (apps-dabao/dabao-console/src/cmds/mesh.rs:434)
+INFO:dabao_console::cmds::mesh: MESH 6933 seq=21 mm=000 d=58r suspect [(0, SlowEdge)] (apps-dabao/dabao-console/src/cmds/mesh.rs:409)
+INFO:dabao_console::cmds::mesh: MESH 6934 seq=22 mm=000 d=64r TAMPER line=0 reason=SlowEdge (apps-dabao/dabao-console/src/cmds/mesh.rs:409)
+INFO:dabao_console::cmds::mesh: MESH ZEROIZED vault EMPTY | tamper events 3 (last: line 0 reason 3 round 6934) (apps-dabao/dabao-console/src/cmds/mesh.rs:446)
+???????????????????????????????????????????????????????????????????????????????
+[bridge 14:02:31] send: mesh disarm
+
+[bridge 14:02:42] send: mesh lines 1 2:3
+
+[bridge 14:02:53] send: mesh scan 200
+
+[bridge 14:05:01] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 14:05:06] connected /dev/cu.usbmodemWKMTW71
+
+[bridge 14:05:12] send: boot
+
+[bridge 14:05:12] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 14:05:14] connected /dev/cu.usbmodemWKMTW73
+
+[bridge 14:05:36] send: mesh status
+mesh status[console] mesh status
+vault EMPTY | tamper events 3 (last: line 0 reason 3 round 6934)
+guard STOPPED (idle: vault empty at boot) round 0, armed at boot
+
+[console] 
+
+
+[bridge 14:05:36] send: mesh lines 1 2:3
+mesh lines 1 2:3[console] mesh lines 1 2:3
+mesh lines = [MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 3 }]
+
+[console] 
+
+
+[bridge 14:05:37] send: mesh scan 200
+mesh scan 200[console] mesh scan 200
+INFO:dabao_console::cmds::mesh: MESH start lines=[MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 3 }] fclk=700000000 settle=1200 timeout=20000 tol=10%/24 (apps-dabao/dabao-console/src/cmds/mesh.rs:657)
+line 0 MeshLine { drive: 1, sense: 1 }: min 51 med 52 max 52 cycles (73/74/74 ns)
+line 1 MeshLine { drive: 2, sense: 3 }: min 71 med 134217727 max 134217727 cycles (101/191739616/191739616 ns)
+static mismatches in 98 rounds
+mesh done after 200 rounds
+
+[console] 
+
+
+[bridge 14:07:49] send: mesh scan 200
+mesh scan 200[console] mesh scan 200
+INFO:dabao_console::cmds::mesh: MESH start lines=[MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 3 }] fclk=700000000 settle=1200 timeout=20000 tol=10%/24 (apps-dabao/dabao-console/src/cmds/mesh.rs:657)
+line 0 MeshLine { drive: 1, sense: 1 }: min 51 med 52 max 52 cycles (73/74/74 ns)
+line 1 MeshLine { drive: 2, sense: 3 }: min 71 med 71 max 134217727 cycles (101/101/191739616 ns)
+static mismatches in 112 rounds
+mesh done after 200 rounds
+
+[console] 
+
+
+[bridge 14:10:39] send: mesh scan 200
+mesh scan 200[console] mesh scan 200
+INFO:dabao_console::cmds::mesh: MESH start lines=[MeshLine { drive: 1, sense: 1 }, MeshLine { drive: 2, sense: 3 }] fclk=700000000 settle=1200 timeout=20000 tol=10%/24 (apps-dabao/dabao-console/src/cmds/mesh.rs:657)
+line 0 MeshLine { drive: 1, sense: 1 }: min 52 med 52 max 52 cycles (74/74/74 ns)
+line 1 MeshLine { drive: 2, sense: 3 }: min 71 med 134217727 max 134217727 cycles (101/191739616/191739616 ns)
+static mismatches in 87 rounds
+mesh done after 200 rounds
+
+[console] 
+
+???????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
+[bridge 14:13:45] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 14:15:00] not connected, dropped command: 'mesh scan 200'
+
+[bridge 14:16:14] connected /dev/cu.usbmodemWKMTW71
+
+[bridge 14:16:25] send: boot
+boot
+
+Command not recognized: ??????????????????????????????????????????????????????????????????????????????????????????????????????????boot
+Commands include: altboot, audit, boot, boardtype, bootwait, echo, idmode, ifr, localecho, lockdown, paranoid, reset, self_destruct, skipping, uf2
+
+[bridge 14:16:46] send: mesh lines 1 2:3
+mesh lines 1 2:3
+
+Command not recognized: mesh
+Commands include: altboot, audit, boot, boardtype, bootwait, echo, idmode, ifr, localecho, lockdown, paranoid, reset, self_destruct, skipping, uf2
+
+[bridge 14:16:57] send: mesh scan 200
+mesh scan 200
+
+Command not recognized: mesh
+Commands include: altboot, audit, boot, boardtype, bootwait, echo, idmode, ifr, localecho, lockdown, paranoid, reset, self_destruct, skipping, uf2
+
+[bridge 14:17:46] send: boot
+
+[bridge 14:17:47] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 14:17:48] connected /dev/cu.usbmodemWKMTW73
+
+[bridge 14:17:52] send: mesh lines 1 2:3
+mesh lines 1 2:3
+[bridge 14:18:04] send: mesh scan 200
+
+[bridge 14:19:17] send: mesh status
+
+[bridge 14:22:31] disconnected: read failed: [Errno 6] Device not configured
+
+[bridge 14:22:33] connected /dev/cu.usbmodemWKMTW71
+
+[bridge 14:39:50] disconnected: read failed: [Errno 6] Device not configured
