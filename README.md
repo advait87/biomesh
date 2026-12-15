@@ -301,9 +301,3 @@ mesh reboot           # back to boot1 for reflashing, no button needed
 - The on-die mesh status is not yet read from Xous (its CSR is only touched
   in boot code today).
 
-## Built with AI
-
-Claude (Anthropic) pair-programmed this: reading the BIO RTL, bio-sim and
-Xous sources, writing the BIO C, the co-simulation, the Xous driver and the
-dashboard, and chasing the errata above. Every number in this README comes
-from a script in this repo that you can rerun.
