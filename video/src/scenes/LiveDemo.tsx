@@ -4,7 +4,7 @@ import {Captions} from '../common';
 import {C, MONO, SANS, sec} from '../theme';
 
 // Unedited phone footage of the Dabao (public/live.mp4, sound removed), framed
-// so the banner and captions never cover the console text.
+// so the banner and captions never cover the console text. Opens the video.
 const TOP = 96;
 const BOTTOM = 150;
 export const LIVE_SECONDS = 36;
@@ -50,7 +50,8 @@ export const LiveDemo: React.FC = () => {
       </div>
       <Captions
         cues={[
-          {at: 0, text: 'The vault is sealed and the BIO mesh guard armed itself at boot. The PB1 pad reads a steady 52 counts.'},
+          {at: 0, text: 'BIO Tamper Mesh, live on a Dabao: a secret is sealed in RRAM and the BIO mesh guard armed itself at boot.'},
+          {at: sec(3.5), text: 'The guard times the PB1 pad’s edge every round: a steady 52 counts.'},
           {at: sec(6), text: 'Now a fingertip across the PB1 and GND pads, at the front edge of the board.'},
           {at: sec(11.5), text: 'Skin adds capacitance, so the pad’s rising edge arrives later.'},
           {at: sec(16.5), text: '57 counts on two rounds in a row: TAMPER → the secret in RRAM is wiped and the wipe verified.'},
